@@ -1,9 +1,7 @@
 
 #ifndef MAGICNET_H
 #define MAGICNET_H
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
+#include "magicnet/platform.h"
 #include <time.h>
 #include <pthread.h>
 #include <semaphore.h>
@@ -82,6 +80,8 @@ struct magicnet_program
 {
     char name[MAGICNET_PROGRAM_NAME_SIZE];
     MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * client;
+    // Serializes client replacement with operations retaining that client.
+    pthread_mutex_t mutex;
 };
 
 enum
@@ -566,7 +566,7 @@ typedef int magicnet_client_state;
 
 struct magicnet_client
 {
-    int sock;
+    magicnet_socket_t sock;
     // The flags must not be instructed by any remote party. These flags are for this server instance only
     // not to be set or updated by command of a remote host.
     int flags;
@@ -649,6 +649,8 @@ struct magicnet_client
         off_t pos_write;
         size_t total;
     } packets_for_client;
+    pthread_mutex_t relay_mutex;
+    bool relay_mutex_initialized;
 
     // These are pending events for this client, events only apply to localhost clients and are a way for
     // the server to inform a local listning client of a particular event that has happend such as a new block being created
@@ -721,7 +723,7 @@ enum
 struct block_transaction;
 struct magicnet_server
 {
-    int sock;
+    magicnet_socket_t sock;
 
     // vector of pthread_t . Holds all the thread ids for every thread created in this server instance.
     struct vector *thread_ids;

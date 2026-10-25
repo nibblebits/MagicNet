@@ -6,34 +6,31 @@
 #include "magicnet/signaling.h"
 #include "magicnet/shared.h"
 #include "magicnet/sharedmutexobj.h"
+#include "magicnet/nthread.h"
 #include <memory.h>
 #include <time.h>
 #include <stdio.h>
 #include <signal.h>
 
 struct magicnet_server *server = NULL;
-bool sig_int_was_sent = false;
-int sig_int_thread_id;
+static volatile sig_atomic_t sig_int_was_sent = 0;
 void sig_int_handler(int sig_num)
 {
-    sigset_t set;
-    sigemptyset(&set);
-    sigaddset(&set, SIGINT);
-    pthread_sigmask(SIG_BLOCK, &set, NULL);
+    (void)sig_num;
+    sig_int_was_sent = 1;
+}
 
-    if (sig_int_was_sent)
-    {
-        magicnet_important("Be patient we are shutting down!\n");
-        return;
-    }
-    sig_int_was_sent = true;
+static void shutdown_server(void)
+{
     magicnet_important("Shutting down please wait!\n");
     magicnet_signals_release_all();
     magicnet_chain_downloaders_shutdown();
     if (server)
     {
         magicnet_server_shutdown_server_instance(server);
+        magicnet_threads_shutdown();
         magicnet_server_free(server);
+        server = NULL;
     }
 
     // Theres still a chance that during the server shutdown some threads might be using the downloaders
@@ -42,7 +39,6 @@ void sig_int_handler(int sig_num)
     magicnet_database_close();
     magicnet_signals_free();
 
-    exit(1);
 }
 
 void make_fake_chain()
@@ -63,21 +59,6 @@ void make_fake_chain()
     printf("done\n");
 }
 
-void *sig_int_listener_thread(void *ptr)
-{
-
-    sigset_t set;
-    sigemptyset(&set);
-    sigaddset(&set, SIGINT);
-    pthread_sigmask(SIG_UNBLOCK, &set, NULL);
-
-    time_t t = time(NULL);
-    while (1)
-    {   
-
-        sleep(1);
-    }
-}
 int test_poll(struct magicnet_nthread_action* action)
 {
     int res = 0;
@@ -184,14 +165,12 @@ int main(int argc, char **argv)
     // but compute the cpu count next time
     // divide by half and thats what
     // we will use...
-    magicnet_init(0, 2);
+    if (magicnet_init(0, 2) < 0)
+        return 1;
 
     
-    sigset_t set;
-    sigemptyset(&set);
-    sigaddset(&set, SIGINT);
-    pthread_sigmask(SIG_BLOCK, &set, NULL);
     signal(SIGINT, sig_int_handler);
+    signal(SIGTERM, sig_int_handler);
 
    
 
@@ -224,11 +203,6 @@ int main(int argc, char **argv)
         return -1;
     }
 
-    if (pthread_create(&sig_int_thread_id, NULL, &sig_int_listener_thread, NULL))
-    {
-        magicnet_log("%s failed to start the sigint thread\n", __FUNCTION__);
-        return -1;
-    }
 
     struct key* key = MAGICNET_public_key();
     struct magicnet_wallet* test_wallet = magicnet_wallet_find(key);
@@ -242,7 +216,7 @@ int main(int argc, char **argv)
 
     // Accept the clients
     bool server_shutdown = false;
-    while (!server_shutdown)
+    while (!server_shutdown && !sig_int_was_sent)
     {
         // Has the server shutdown
         magicnet_server_lock(server);
@@ -257,9 +231,12 @@ int main(int argc, char **argv)
         if (client)
         {
             magicnet_server_client_push(client);
+            magicnet_client_shared_release(client);
            
         }
 
         usleep(1000);
     }
+    shutdown_server();
+    return 0;
 }

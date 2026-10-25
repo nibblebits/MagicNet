@@ -1,27 +1,16 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-#include <arpa/inet.h>
+#include "magicnet/platform.h"
 #include <unistd.h>
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <sys/select.h>
-#include <sys/signal.h>
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <pthread.h>
+#include <limits.h>
 #include <errno.h>
 #include <sys/types.h>
-#include <sys/wait.h>
-#include <sys/ioctl.h>
 #include <assert.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <dirent.h>
-#include <fcntl.h>
 #include <stdlib.h>
 #include <pthread.h>
 #include "magicnet/signaling.h"
@@ -38,7 +27,7 @@
 size_t magicnet_server_clients_count(struct magicnet_server *server);
 size_t magicnet_server_outgoing_clients_count(struct magicnet_server *server);
 
-int magicnet_init_client(MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * client_shared, struct magicnet_server *server, int connfd, struct sockaddr_in *addr_in);
+int magicnet_init_client(MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * client_shared, struct magicnet_server *server, magicnet_socket_t connfd, struct sockaddr_in *addr_in);
 int magicnet_client_preform_entry_protocol_read(struct magicnet_client *client, struct magicnet_packet *packet);
 
 // not the same as free, the memory of client isnt freed.
@@ -61,10 +50,21 @@ int magicnet_client_read_council_certificate(struct magicnet_client *client, str
 int magicnet_client_unread_bytes_count(struct magicnet_client *client);
 int magicnet_client_insert_bytes(struct magicnet_client *client, void *ptr_in, size_t amount, size_t offset_index);
 
-// WE WILL RULE OUT THE MULTITHREADING ISSUE WITH A TEMPORARY MUTEX.
-pthread_mutex_t tmp_mutex;
-
 size_t magicnet_client_unflushed_bytes(struct magicnet_client *client);
+
+/* Every nested decoder must stay inside the frame currently being decoded. */
+static bool magicnet_client_can_read_bytes(struct magicnet_client *client, size_t amount)
+{
+    struct magicnet_packet *packet = client->packet_in_loading;
+    if (!packet)
+    {
+        return amount <= INT_MAX;
+    }
+    int expected = magicnet_signed_data(packet)->expected_size;
+    int consumed = packet->not_sent.total_read_bytes;
+    return expected >= 0 && consumed >= 0 && consumed <= expected &&
+           amount <= (size_t)(expected - consumed);
+}
 
 bool magicnet_client_localhost(struct magicnet_client *client)
 {
@@ -216,18 +216,16 @@ void magicnet_client_shared_lock(MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_cl
     }
 
     magicnet_client_lock(client);
-    magicnet_shared_mutex_obj_owner_release(client_shared);
+    /* Keep the owner alive until shared_unlock releases the locked mutex. */
 }
 
 void magicnet_client_shared_unlock(MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * client_shared)
 {
-    struct magicnet_client *client = magicnet_shared_mutex_obj_owner_hold(client_shared);
-    if (!client)
+    if (!client_shared)
     {
         return;
     }
-
-    magicnet_client_unlock(client);
+    magicnet_shared_mutex_obj_unlock(client_shared);
     magicnet_shared_mutex_obj_owner_release(client_shared);
 }
 
@@ -251,6 +249,8 @@ void magicnet_packet_make_new_id(struct magicnet_packet *packet)
 struct magicnet_packet *magicnet_packet_new()
 {
     struct magicnet_packet *packet = calloc(1, sizeof(struct magicnet_packet));
+    if (!packet)
+        return NULL;
     magicnet_packet_make_new_id(packet);
     return packet;
 }
@@ -305,9 +305,45 @@ int magicnet_packet_resign_on_send(struct magicnet_packet *packet)
 
 void magicnet_client_destruct(struct magicnet_client *client)
 {
+    if (client->sock != MAGICNET_INVALID_SOCKET)
+    {
+        magicnet_socket_close(client->sock);
+        client->sock = MAGICNET_INVALID_SOCKET;
+    }
     client->flags &= ~MAGICNET_CLIENT_FLAG_CONNECTED;
 
+    for (int i = 0; i < MAGICNET_MAX_AWAITING_PACKETS; i++)
+    {
+        magicnet_free_packet_pointers(&client->packets_for_client.packets[i]);
+    }
     memset(&client->packets_for_client, 0, sizeof(client->packets_for_client));
+    if (client->relay_mutex_initialized)
+    {
+        pthread_mutex_destroy(&client->relay_mutex);
+        client->relay_mutex_initialized = false;
+    }
+
+    magicnet_packet_free(client->packet_in_loading);
+    client->packet_in_loading = NULL;
+    if (client->packet_monitoring.packets)
+    {
+        vector_set_peek_pointer(client->packet_monitoring.packets, 0);
+        struct magicnet_packet *packet = vector_peek_ptr(client->packet_monitoring.packets);
+        while (packet)
+        {
+            magicnet_packet_free(packet);
+            packet = vector_peek_ptr(client->packet_monitoring.packets);
+        }
+        vector_free(client->packet_monitoring.packets);
+        client->packet_monitoring.packets = NULL;
+    }
+    vector_free(client->packet_monitoring.type_ids);
+    client->packet_monitoring.type_ids = NULL;
+    if (client->reqres)
+    {
+        magicnet_reqres_free(client->reqres);
+        client->reqres = NULL;
+    }
 
     if (client->events)
     {
@@ -360,7 +396,11 @@ MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * magicnet_client_new()
         return NULL;
     }
 
-    magicnet_init_client(client_shared, NULL, 0, NULL);
+    if (magicnet_init_client(client_shared, NULL, MAGICNET_INVALID_SOCKET, NULL) < 0)
+    {
+        magicnet_client_shared_release(client_shared);
+        return NULL;
+    }
     return client_shared;
 }
 
@@ -411,6 +451,11 @@ void magicnet_server_free(struct magicnet_server *server)
     if (!server)
     {
         return;
+    }
+    if (server->sock != MAGICNET_INVALID_SOCKET)
+    {
+        magicnet_socket_close(server->sock);
+        server->sock = MAGICNET_INVALID_SOCKET;
     }
     magicnet_server_reset_block_sequence(server);
     vector_free(server->next_block.block_transactions);
@@ -548,21 +593,24 @@ void magicnet_server_recalculate_my_ip(struct magicnet_server *server)
 
 struct magicnet_server *magicnet_server_start(int port)
 {
-    int sockfd, len;
+    magicnet_socket_t sockfd;
+    int len;
     struct sockaddr_in servaddr, cli;
 
     // Ignore all SIGPIPE
+#ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
+#endif
 
     // socket create and verification
-    sockfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (sockfd == -1)
+    sockfd = magicnet_socket_create(AF_INET, SOCK_STREAM, 0);
+    if (sockfd == MAGICNET_INVALID_SOCKET)
     {
         magicnet_log("socket creation failed...\n");
-        exit(0);
+        return NULL;
     }
 
-    bzero(&servaddr, sizeof(servaddr));
+    memset(&servaddr, 0, sizeof(servaddr));
 
     // assign IP, PORT
     servaddr.sin_family = AF_INET;
@@ -570,15 +618,17 @@ struct magicnet_server *magicnet_server_start(int port)
     servaddr.sin_port = htons(port);
 
     int _true = 1;
-    if (setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &_true, sizeof(int)) < 0)
+    if (setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, (const char *)&_true, sizeof(int)) < 0)
     {
         magicnet_log("Failed to set socket reusable option\n");
+        magicnet_socket_close(sockfd);
         return NULL;
     }
 
-    if (setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &_true, sizeof(int)) < 0)
+    if (setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, (const char *)&_true, sizeof(int)) < 0)
     {
         magicnet_log("Failed to set socket reusable option\n");
+        magicnet_socket_close(sockfd);
         return NULL;
     }
 
@@ -586,20 +636,29 @@ struct magicnet_server *magicnet_server_start(int port)
     if ((bind(sockfd, (struct sockaddr *)&servaddr, sizeof(servaddr))) != 0)
     {
         magicnet_log("server socket bind failed...\n");
+        magicnet_socket_close(sockfd);
         return NULL;
     }
 
     if ((listen(sockfd, MAGICNET_MAX_INCOMING_CONNECTIONS)) != 0)
     {
         magicnet_log("TCP Server Listen failed...\n");
+        magicnet_socket_close(sockfd);
         return NULL;
     }
 
     struct magicnet_server *server = calloc(1, sizeof(struct magicnet_server));
+    if (!server)
+    {
+        magicnet_socket_close(sockfd);
+        return NULL;
+    }
     server->sock = sockfd;
     if (pthread_rwlock_init(&server->lock, NULL) != 0)
     {
         magicnet_log("Failed to initialize the server lock\n");
+        magicnet_socket_close(sockfd);
+        free(server);
         return NULL;
     }
 
@@ -1169,7 +1228,7 @@ void magicnet_client_set_max_bytes_to_recv_per_second(struct magicnet_client *cl
     client->reset_max_bytes_to_recv_at = time(NULL) + reset_in_seconds;
 }
 
-int magicnet_init_client(MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * client_shared, struct magicnet_server *server, int connfd, struct sockaddr_in *addr_in)
+int magicnet_init_client(MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * client_shared, struct magicnet_server *server, magicnet_socket_t connfd, struct sockaddr_in *addr_in)
 {
     int res = 0;
     struct magicnet_client *client = magicnet_shared_mutex_obj_owner_hold(client_shared);
@@ -1179,7 +1238,14 @@ int magicnet_init_client(MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) 
     }
 
     memset(client, 0, sizeof(struct magicnet_client));
+    client->our_shared_ptr = client_shared;
     client->sock = connfd;
+    if (pthread_mutex_init(&client->relay_mutex, NULL) != 0)
+    {
+        res = -1;
+        goto out;
+    }
+    client->relay_mutex_initialized = true;
     client->server = server;
     client->flags |= MAGICNET_CLIENT_FLAG_CONNECTED;
     client->connection_began = time(NULL);
@@ -1187,6 +1253,11 @@ int magicnet_init_client(MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) 
     client->max_bytes_recv_per_second = MAGICNET_IDEAL_DATA_TRANSFER_BYTE_RATE_PER_SECOND;
     client->events = vector_create(sizeof(struct magicnet_event *));
     client->reqres = magicnet_reqres_new(client_shared);
+    if (!client->events || !client->reqres)
+    {
+        res = MAGICNET_ERROR_OUT_OF_MEMORY;
+        goto out;
+    }
     // We lied we haven't got a packet yet but we need to be sure the connection isnt booted right away.
     client->last_packet_received = time(NULL);
 
@@ -1208,7 +1279,7 @@ int magicnet_init_client(MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) 
 
     if (addr_in)
     {
-        memcpy(&client->client_info, addr_in, sizeof(&client->client_info));
+        memcpy(&client->client_info, addr_in, sizeof(client->client_info));
     }
     for (int i = 0; i < MAGICNET_MAX_AWAITING_PACKETS; i++)
     {
@@ -1216,6 +1287,11 @@ int magicnet_init_client(MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) 
     }
 
     client->unflushed_data = buffer_create();
+    if (!client->unflushed_data)
+    {
+        res = MAGICNET_ERROR_OUT_OF_MEMORY;
+        goto out;
+    }
 
     // be super careful with this, our own data must be deletedbefore the mutex
     // at all times for this to be safe.
@@ -1227,18 +1303,22 @@ out:
         if (client->packet_monitoring.packets)
         {
             vector_free(client->packet_monitoring.packets);
+            client->packet_monitoring.packets = NULL;
         }
 
         if (client->packet_monitoring.type_ids)
         {
             vector_free(client->packet_monitoring.type_ids);
+            client->packet_monitoring.type_ids = NULL;
         }
 
         if (client->unflushed_data)
         {
             buffer_free(client->unflushed_data);
+            client->unflushed_data = NULL;
         }
     }
+    magicnet_shared_mutex_obj_owner_release(client_shared);
     return res;
 }
 
@@ -1247,7 +1327,8 @@ out:
  */
 MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * magicnet_tcp_network_connect_for_ip_for_server(struct magicnet_server *server, const char *ip_address, int port, const char *program_name, int signal_id, int flags)
 {
-    int sockfd, res;
+    magicnet_socket_t sockfd;
+    int res;
     struct sockaddr_in servaddr;
     struct timeval timeout;
     fd_set fdset;
@@ -1266,24 +1347,34 @@ MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * magicnet_tcp_network_co
     }
 
     // Create socket
-    sockfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (sockfd < 0)
+    sockfd = magicnet_socket_create(AF_INET, SOCK_STREAM, 0);
+    if (sockfd == MAGICNET_INVALID_SOCKET)
     {
         return NULL;
     }
 
+#ifndef _WIN32
+    if (sockfd >= FD_SETSIZE)
+    {
+        magicnet_socket_close(sockfd);
+        return NULL;
+    }
+#endif
     if (!(flags & MAGICNET_CLIENT_FLAG_MUST_BLOCK))
     {
         // Make socket non-blocking
-        int flags = fcntl(sockfd, F_GETFL, 0);
-        fcntl(sockfd, F_SETFL, flags | O_NONBLOCK);
+        if (magicnet_socket_set_nonblocking(sockfd) < 0)
+        {
+            magicnet_socket_close(sockfd);
+            return NULL;
+        }
     }
 
     // Start connect
     res = connect(sockfd, (struct sockaddr *)&servaddr, sizeof(servaddr));
-    if (res < 0 && errno != EINPROGRESS)
+    if (res < 0 && magicnet_socket_last_error() != EINPROGRESS)
     {
-        close(sockfd);
+        magicnet_socket_close(sockfd);
         return NULL;
     }
 
@@ -1297,22 +1388,21 @@ MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * magicnet_tcp_network_co
     res = select(sockfd + 1, NULL, &fdset, NULL, &timeout);
     if (res == 0)
     {
-        close(sockfd); // Timeout
+        magicnet_socket_close(sockfd); // Timeout
         return NULL;
     }
     else if (res < 0)
     {
-        close(sockfd); // select() error
+        magicnet_socket_close(sockfd); // select() error
         return NULL;
     }
 
     // Check socket error
     int so_error;
     socklen_t len = sizeof so_error;
-    getsockopt(sockfd, SOL_SOCKET, SO_ERROR, &so_error, &len);
-    if (so_error != 0)
+    if (getsockopt(sockfd, SOL_SOCKET, SO_ERROR, (char *)&so_error, &len) < 0 || so_error != 0)
     {
-        close(sockfd);
+        magicnet_socket_close(sockfd);
         return NULL;
     }
 
@@ -1325,10 +1415,15 @@ MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * magicnet_tcp_network_co
     if (!mclient_shared)
     {
         magicnet_server_unlock(server);
-        close(sockfd);
+        magicnet_socket_close(sockfd);
         return NULL;
     }
-    magicnet_init_client(mclient_shared, server, sockfd, &servaddr);
+    if (magicnet_init_client(mclient_shared, server, sockfd, &servaddr) < 0)
+    {
+        magicnet_server_unlock(server);
+        magicnet_client_shared_release(mclient_shared);
+        return NULL;
+    }
     struct magicnet_client *mclient = magicnet_shared_mutex_obj_owner_hold(mclient_shared);
     mclient->flags |= MAGICNET_CLIENT_FLAG_CONNECTED | MAGICNET_CLIENT_FLAG_IS_OUTGOING_CONNECTION;
     if (flags & MAGICNET_CLIENT_FLAG_MUST_BLOCK)
@@ -1341,7 +1436,7 @@ MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * magicnet_tcp_network_co
 
     if (program_name)
     {
-        memcpy(mclient->program_name, program_name, sizeof(mclient->program_name));
+        snprintf(mclient->program_name, sizeof(mclient->program_name), "%s", program_name);
     }
 
     magicnet_shared_mutex_obj_owner_release(mclient_shared);
@@ -1355,7 +1450,7 @@ out:
 MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * magicnet_accept(struct magicnet_server *server)
 {
     struct sockaddr_in client;
-    int client_len = sizeof(client);
+    socklen_t client_len = sizeof(client);
     bool server_is_shutting_down = false;
     struct magicnet_client *mclient = NULL;
     MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) *mclient_shared = NULL;
@@ -1372,8 +1467,8 @@ MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * magicnet_accept(struct 
         return NULL;
     }
 
-    int connfd = accept(server->sock, (struct sockaddr *)&client, &client_len);
-    if (connfd < 0)
+    magicnet_socket_t connfd = accept(server->sock, (struct sockaddr *)&client, &client_len);
+    if (connfd == MAGICNET_INVALID_SOCKET)
     {
         magicnet_log("Nobody connected with us :(\n");
         return NULL;
@@ -1381,22 +1476,9 @@ MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * magicnet_accept(struct 
 
     magicnet_log("Received connection from %s:%d\n", inet_ntoa(client.sin_addr), ntohs(client.sin_port));
 
-    int flags = fcntl(connfd, F_GETFL, 0);
-    if (flags == -1)
+    if (magicnet_socket_set_nonblocking(connfd) < 0)
     {
-        magicnet_log("%s issue getting flags of socket\n", __FUNCTION__);
-        close(connfd);
-        return NULL;
-    }
-
-#warning "TOO MUCH REPETITION MAKE A CLEANUP LABEL FURTHER DOWN AND MOVE THE LOGIC TODO"
-
-    // Let's make sure it remains non-blocking, for server sockets we never block
-    // the whole protocol is a state based protocol.
-    if (fcntl(connfd, F_SETFL, flags | O_NONBLOCK) == -1)
-    {
-        magicnet_log("%s issue setting sockedt to non-blocking\n", __FUNCTION__);
-        close(connfd);
+        magicnet_socket_close(connfd);
         return NULL;
     }
 
@@ -1404,16 +1486,17 @@ MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * magicnet_accept(struct 
     timeout.tv_sec = MAGICNET_CLIENT_TIMEOUT_SECONDS;
     timeout.tv_usec = 0;
 
-    if (setsockopt(connfd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
-                   sizeof timeout) < 0)
+    if (magicnet_socket_set_timeout(connfd, MAGICNET_CLIENT_TIMEOUT_SECONDS) < 0)
     {
         magicnet_log("Failed to set socket timeout\n");
+        magicnet_socket_close(connfd);
         return NULL;
     }
     int _true = 1;
-    if (setsockopt(connfd, IPPROTO_TCP, TCP_NODELAY, &_true, sizeof(int)) < 0)
+    if (setsockopt(connfd, IPPROTO_TCP, TCP_NODELAY, (const char *)&_true, sizeof(int)) < 0)
     {
         magicnet_log("Failed to set socket reusable option\n");
+        magicnet_socket_close(connfd);
         return NULL;
     }
 
@@ -1424,13 +1507,20 @@ MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * magicnet_accept(struct 
         // We couldn't get a free client...
         magicnet_log("%s clients are full\n", __FUNCTION__);
         magicnet_server_unlock(server);
+        magicnet_socket_close(connfd);
         return NULL;
     }
     mclient = magicnet_shared_mutex_obj_owner_hold(mclient_shared);
-    magicnet_init_client(mclient_shared, server, connfd, &client);
+    if (magicnet_init_client(mclient_shared, server, connfd, &client) < 0)
+    {
+        magicnet_server_unlock(server);
+        magicnet_shared_mutex_obj_owner_release(mclient_shared);
+        magicnet_shared_mutex_obj_owner_release(mclient_shared);
+        return NULL;
+    }
     strncpy(mclient->peer_info.ip_address, inet_ntoa(client.sin_addr), sizeof(mclient->peer_info.ip_address));
     // bad solution different localhost ips are possible fix that..
-    if (strcmp(inet_ntoa(client.sin_addr), "127.0.0.1") == 0)
+    if ((ntohl(client.sin_addr.s_addr) >> 24) == 127)
     {
         // This is a localhost connection, therefore packets that are not signed are allowed.
         mclient->flags |= MAGICNET_CLIENT_FLAG_IS_LOCAL_HOST;
@@ -1447,15 +1537,26 @@ MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * magicnet_accept(struct 
 
 void magicnet_client_close(struct magicnet_client *client)
 {
-    close(client->sock);
+    magicnet_client_lock(client);
+    if (client->sock != MAGICNET_INVALID_SOCKET)
+    {
+        magicnet_socket_close(client->sock);
+        client->sock = MAGICNET_INVALID_SOCKET;
+    }
+    client->flags &= ~MAGICNET_CLIENT_FLAG_CONNECTED;
+    magicnet_client_unlock(client);
 }
 
 void magicnet_shared_client_close(MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * sclient)
 {
     struct magicnet_client *client = magicnet_client_shared_hold(sclient);
+    if (!client)
+    {
+        return;
+    }
     magicnet_important("%s client %p was closed, total bytes read=%i total bytes wrote=%i, average download speed=%i bps, average upload speed=%i bps, time elapsed=%i\n", __FUNCTION__, client, client->total_bytes_received, client->total_bytes_sent, magicnet_client_average_download_speed(client), magicnet_client_average_upload_speed(client), magicnet_client_time_elapsed(client));
 
-    close(client->sock);
+    magicnet_client_close(client);
     // Deletion moved to the actual shared pointer logic
     magicnet_client_shared_release(sclient);
 }
@@ -1486,25 +1587,26 @@ void magicnet_client_readjust_download_speed(struct magicnet_client *client)
  */
 int magicnet_client_unread_bytes_count(struct magicnet_client *client)
 {
-    int bytes_available = 0;
-    if (ioctl(client->sock, FIONREAD, &bytes_available) == -1)
-    {
-        return -1;
-    }
-
-    return bytes_available;
+    return magicnet_socket_available(client->sock);
 }
 int magicnet_read_bytes(struct magicnet_client *client, void *ptr_out, size_t amount, struct buffer *store_in_buffer)
 {
     int res = 0;
 
-    // NO MULTITHREADING ISSUES IWTH READ.
-    // test multit-hreading problem to determine if its an issue or not
-    pthread_mutex_lock(&tmp_mutex);
+    magicnet_client_lock(client);
+    if ((amount && !ptr_out) || !magicnet_client_can_read_bytes(client, amount))
+    {
+        magicnet_client_unlock(client);
+        return -1;
+    }
     size_t amount_read = 0;
     while (amount_read < amount)
     {
-        res = recv(client->sock, ptr_out + amount_read, amount - amount_read, 0);
+        res = recv(client->sock, (char *)ptr_out + amount_read, amount - amount_read, 0);
+        if (res < 0 && magicnet_socket_last_error() == EINTR)
+        {
+            continue;
+        }
         if (res <= 0)
         {
             res = -1;
@@ -1514,16 +1616,24 @@ int magicnet_read_bytes(struct magicnet_client *client, void *ptr_out, size_t am
         // Only record the bytes we actually received in this iteration.
         if (store_in_buffer)
         {
-            buffer_write_bytes(store_in_buffer, ptr_out + amount_read, res);
+            if (buffer_write_bytes(store_in_buffer, (char *)ptr_out + amount_read, res) < 0)
+            {
+                res = -1;
+                break;
+            }
         }
 
         client->total_bytes_received += res;
         amount_read += res;
+        if (client->packet_in_loading)
+        {
+            client->packet_in_loading->not_sent.total_read_bytes += res;
+        }
         magicnet_client_readjust_download_speed(client);
         usleep(client->recv_delay);
     }
 
-    pthread_mutex_unlock(&tmp_mutex);
+    magicnet_client_unlock(client);
     return res;
 }
 
@@ -1561,7 +1671,7 @@ int magicnet_client_flush(struct magicnet_client *client)
 {
     int res = 0;
 
-    pthread_mutex_lock(&tmp_mutex);
+    magicnet_client_lock(client);
     // CORRECT!!!
     struct buffer *unflushed_data_buf = magicnet_client_unflushed_bytes_buffer(client);
     int total_bytes = magicnet_client_unflushed_bytes(client);
@@ -1577,7 +1687,12 @@ int magicnet_client_flush(struct magicnet_client *client)
         // theres an overflow with the  ptr_in+amount_written, valgrind,
         // NOT OVERFLOW UNINITIALIZED BYTES
         // i believe to be a false positive come back to check.
-        res = write(client->sock, ptr_in + amount_written, total_bytes - amount_written);
+        res = send(client->sock, (char *)ptr_in + amount_written,
+                   total_bytes - amount_written, MSG_NOSIGNAL);
+        if (res < 0 && magicnet_socket_last_error() == EINTR)
+        {
+            continue;
+        }
         if (res <= 0)
         {
             res = -1;
@@ -1592,7 +1707,7 @@ int magicnet_client_flush(struct magicnet_client *client)
     buffer_empty(unflushed_data_buf);
 
 out:
-    pthread_mutex_unlock(&tmp_mutex);
+    magicnet_client_unlock(client);
     return res;
 }
 
@@ -1611,16 +1726,17 @@ int magicnet_client_insert_bytes(struct magicnet_client *client, void *ptr_in, s
 int magicnet_write_bytes(struct magicnet_client *client, void *ptr_in, size_t amount, struct buffer *store_in_buffer)
 {
     int res = 0;
-    size_t amount_written = 0;
+    magicnet_client_lock(client);
 
     // New design no longer flushes directly to the socket
     // now we store it in memory incase we need to count it later on ;)
-    buffer_write_bytes(client->unflushed_data, ptr_in, amount);
+    res = buffer_write_bytes(client->unflushed_data, ptr_in, amount);
     // Sometimes we are to store the result in a buffer for debugging and validation purposes..
-    if (store_in_buffer)
+    if (res >= 0 && store_in_buffer)
     {
-        buffer_write_bytes(store_in_buffer, ptr_in, amount);
+        res = buffer_write_bytes(store_in_buffer, ptr_in, amount);
     }
+    magicnet_client_unlock(client);
     return res;
 }
 
@@ -1747,15 +1863,20 @@ int magicnet_client_read_user_defined_packet(struct magicnet_client *client, str
 
     // Let's read the packet type.
     long packet_type = magicnet_read_long(client, packet_out->not_sent.tmp_buf);
-    if (packet_type < 0)
+    if (packet_type < 0 || packet_type > INT_MAX)
     {
         res = -1;
         goto out;
     }
 
-    // TODO CHECK THEY CANT JUST DECLARE MASSIVE PAKCET SIZES, HAVE SOME LIMITS
     long data_size = magicnet_read_long(client, packet_out->not_sent.tmp_buf);
-    data = calloc(1, data_size);
+    if (data_size < 0 || data_size > MAGICNET_magicnet_request_input_data_MAXIMUM_SIZE ||
+        !magicnet_client_can_read_bytes(client, (size_t)data_size))
+    {
+        res = -1;
+        goto out;
+    }
+    data = calloc(1, data_size ? (size_t)data_size : 1);
     if (!data)
     {
         res = -1;
@@ -1771,6 +1892,13 @@ int magicnet_client_read_user_defined_packet(struct magicnet_client *client, str
     res = magicnet_read_bytes(client, magicnet_signed_data(packet_out)->payload.user_defined.program_name, sizeof(magicnet_signed_data(packet_out)->payload.user_defined.program_name), packet_out->not_sent.tmp_buf);
     if (res < 0)
     {
+        goto out;
+    }
+
+    if (!memchr(magicnet_signed_data(packet_out)->payload.user_defined.program_name, '\0',
+                sizeof(magicnet_signed_data(packet_out)->payload.user_defined.program_name)))
+    {
+        res = -1;
         goto out;
     }
 
@@ -1846,6 +1974,8 @@ int magicnet_client_read_verifier_signup_packet(struct magicnet_client *client, 
 {
     int res = 0;
     magicnet_signed_data(packet_out)->payload.verifier_signup.certificate = magicnet_council_certificate_create();
+    if (!magicnet_signed_data(packet_out)->payload.verifier_signup.certificate)
+        return MAGICNET_ERROR_OUT_OF_MEMORY;
     // Read the certificate
     res = magicnet_client_read_council_certificate(client, magicnet_signed_data(packet_out)->payload.verifier_signup.certificate, packet_out->not_sent.tmp_buf);
     if (res < 0)
@@ -1859,9 +1989,10 @@ out:
         if (magicnet_signed_data(packet_out)->payload.verifier_signup.certificate)
         {
             magicnet_council_certificate_free(magicnet_signed_data(packet_out)->payload.verifier_signup.certificate);
+            magicnet_signed_data(packet_out)->payload.verifier_signup.certificate = NULL;
         }
     }
-    return 0;
+    return res;
 }
 
 int magicnet_client_verify_packet_was_signed(struct magicnet_packet *packet)
@@ -1872,7 +2003,6 @@ int magicnet_client_verify_packet_was_signed(struct magicnet_packet *packet)
         return -1;
     }
 
-    magicnet_log("%s key=%s, hash=%s, sig1=%s, sig2=%s\n", __FUNCTION__, packet->pub_key.key, packet->datahash, packet->signature.pr_sig, packet->signature.ps_sig);
     // Let's ensure that they signed the hash that was given to us
     int res = public_verify(&packet->pub_key, packet->datahash, sizeof(packet->datahash), &packet->signature);
     if (res < 0)
@@ -1975,7 +2105,21 @@ int magicnet_read_transaction(struct magicnet_client *client, struct block_trans
         goto out;
     }
 
+    if (!magicnet_client_can_read_bytes(client, transaction_out->data.size) ||
+        !memchr(transaction_out->hash, '\0', sizeof(transaction_out->hash)) ||
+        !memchr(transaction_out->data.program_name, '\0', sizeof(transaction_out->data.program_name)) ||
+        !memchr(transaction_out->data.prev_block_hash, '\0', sizeof(transaction_out->data.prev_block_hash)))
+    {
+        res = -1;
+        goto out;
+    }
+
     transaction_out->data.ptr = malloc(transaction_out->data.size);
+    if (transaction_out->data.size && !transaction_out->data.ptr)
+    {
+        res = MAGICNET_ERROR_OUT_OF_MEMORY;
+        goto out;
+    }
     res = magicnet_read_bytes(client, transaction_out->data.ptr, transaction_out->data.size, store_in_buffer);
     if (res < 0)
     {
@@ -2076,17 +2220,29 @@ int magicnet_client_read_block(struct magicnet_client *client, struct block **bl
     time_t block_time;
     struct signature signature;
     struct block *block = NULL;
+    struct block_transaction_group *transaction_group = NULL;
+    *block_out = NULL;
     int total_transactions = magicnet_read_int(client, write_buf);
-    if (total_transactions < 0)
+    if (total_transactions < 0 || total_transactions > MAGICNET_MAX_TOTAL_TRANSACTIONS_IN_BLOCK)
     {
-        res = total_transactions;
+        res = -1;
         goto out;
     }
 
-    struct block_transaction_group *transaction_group = block_transaction_group_new();
+    transaction_group = block_transaction_group_new();
+    if (!transaction_group)
+    {
+        res = MAGICNET_ERROR_OUT_OF_MEMORY;
+        goto out;
+    }
     for (int i = 0; i < total_transactions; i++)
     {
         struct block_transaction *transaction = block_transaction_new();
+        if (!transaction)
+        {
+            res = MAGICNET_ERROR_OUT_OF_MEMORY;
+            goto out;
+        }
         res = magicnet_read_transaction(client, transaction, write_buf);
         if (res < 0)
         {
@@ -2094,7 +2250,12 @@ int magicnet_client_read_block(struct magicnet_client *client, struct block **bl
             goto out;
         }
 
-        block_transaction_add(transaction_group, transaction);
+        res = block_transaction_add(transaction_group, transaction);
+        if (res < 0)
+        {
+            block_transaction_free(transaction);
+            goto out;
+        }
     }
     block_transaction_group_hash_create(transaction_group, transaction_group->hash);
 
@@ -2128,15 +2289,26 @@ int magicnet_client_read_block(struct magicnet_client *client, struct block **bl
         goto out;
     }
 
-    block = block_create_with_group(hash, prev_hash, block_transaction_group_clone(transaction_group));
+    if (!memchr(hash, '\0', sizeof(hash)) || !memchr(prev_hash, '\0', sizeof(prev_hash)))
+    {
+        res = -1;
+        goto out;
+    }
+    block = block_create_with_group(hash, prev_hash, transaction_group);
     if (!block)
     {
         res = MAGICNET_ERROR_UNKNOWN;
         goto out;
     }
+    transaction_group = NULL; /* The block now owns the group. */
 
     // Council certificates seem okay for the new implementation.. no io issue..
     block->certificate = magicnet_council_certificate_create();
+    if (!block->certificate)
+    {
+        res = MAGICNET_ERROR_OUT_OF_MEMORY;
+        goto out;
+    }
     res = magicnet_client_read_council_certificate(client, block->certificate, write_buf);
     if (res < 0)
     {
@@ -2166,7 +2338,13 @@ int magicnet_client_read_block(struct magicnet_client *client, struct block **bl
     }
 
     *block_out = block;
+    block = NULL;
 out:
+    if (transaction_group)
+    {
+        block_transaction_group_free(transaction_group);
+    }
+    block_free(block);
     return res;
 }
 
@@ -2177,9 +2355,9 @@ int magicnet_client_read_block_send_packet(struct magicnet_client *client, struc
     magicnet_signed_data(packet_out)->payload.block_send.blocks = vector_create(sizeof(struct block *));
 
     int total_blocks = magicnet_read_int(client, packet_out->not_sent.tmp_buf);
-    if (total_blocks < 0)
+    if (total_blocks < 0 || total_blocks > MAGICNET_MAX_BLOCK_SUPER_DOWNLOAD_REQUEST_BLOCK_COUNT)
     {
-        res = total_blocks;
+        res = -1;
         goto out;
     }
 
@@ -2453,9 +2631,9 @@ int magicnet_client_read_transaction_list_response_packet(struct magicnet_client
 
     // Read the total transactions
     total_transactions = magicnet_read_int(client, packet_out->not_sent.tmp_buf);
-    if (total_transactions < 0)
+    if (total_transactions < 0 || total_transactions > MAGICNET_MAX_TRANSACTIONS_IN_TRANSACTIONS_LIST_REQUEST)
     {
-        res = total_transactions;
+        res = -1;
         goto out;
     }
 
@@ -2466,6 +2644,7 @@ int magicnet_client_read_transaction_list_response_packet(struct magicnet_client
         res = magicnet_read_transaction(client, transaction, packet_out->not_sent.tmp_buf);
         if (res < 0)
         {
+            block_transaction_free(transaction);
             goto out;
         }
         vector_push(transactions, &transaction);
@@ -2478,7 +2657,7 @@ int magicnet_client_read_transaction_list_response_packet(struct magicnet_client
 out:
     if (res < 0)
     {
-        vector_free(transactions);
+        block_transaction_vector_free(transactions);
     }
     return res;
 }
@@ -2538,9 +2717,9 @@ int magicnet_client_read_events_poll_packet(struct magicnet_client *client, stru
 {
     int res = 0;
     long total_events = magicnet_read_long(client, packet_out->not_sent.tmp_buf);
-    if (total_events < 0)
+    if (total_events < 0 || total_events > MAGICNET_MAX_QUEUED_EVENTS)
     {
-        res = total_events;
+        res = -1;
         goto out;
     }
 
@@ -2555,9 +2734,9 @@ int magicnet_client_read_events_res_packet(struct magicnet_client *client, struc
     int res = 0;
 
     long total_events = magicnet_read_long(client, packet_out->not_sent.tmp_buf);
-    if (total_events < 0)
+    if (total_events < 0 || total_events > MAGICNET_MAX_QUEUED_EVENTS)
     {
-        res = total_events;
+        res = -1;
         goto out;
     }
 
@@ -2610,14 +2789,19 @@ int magicnet_client_read_unknown_bytes(struct magicnet_client *client, char **da
     }
 
     data_size = res;
-    if (data_size > max_size)
+    if (data_size > max_size || !magicnet_client_can_read_bytes(client, data_size))
     {
         magicnet_log("%s the data size is too large\n", __FUNCTION__);
         res = -1;
         goto out;
     }
 
-    data = calloc(1, data_size);
+    data = calloc(1, data_size ? data_size : 1);
+    if (!data)
+    {
+        res = MAGICNET_ERROR_OUT_OF_MEMORY;
+        goto out;
+    }
     res = magicnet_read_bytes(client, (void *)data, data_size, write_to_buf);
     if (res < 0)
     {
@@ -2650,8 +2834,14 @@ int magicnet_client_read_magicnet_request_response_output_data(struct magicnet_c
     }
 
     req_res_output_data = magicnet_reqres_output_data_create((void *)output_data_ptr, output_len);
+    if (!req_res_output_data)
+    {
+        res = MAGICNET_ERROR_OUT_OF_MEMORY;
+        goto out;
+    }
     *output_data_out = req_res_output_data;
 out:
+    free(output_data_ptr);
     return res;
 }
 
@@ -2669,6 +2859,11 @@ int magicnet_client_read_magicnet_request_input_data(struct magicnet_client *cli
     }
 
     req_res_input_data = magicnet_reqres_input_data_create((void *)input_data_ptr, input_data_len);
+    if (!req_res_input_data)
+    {
+        res = MAGICNET_ERROR_OUT_OF_MEMORY;
+        goto out;
+    }
     *input_data_out = req_res_input_data;
 out:
     if (input_data_ptr)
@@ -2774,6 +2969,11 @@ int magicnet_client_read_request_response_packet(struct magicnet_client *client,
     magicnet_signed_data(packet_out)->payload.request_response.input_data = input_data;
     magicnet_signed_data(packet_out)->payload.request_response.output_data = output_data;
 out:
+    if (res < 0)
+    {
+        magicnet_reqres_input_data_free(input_data);
+        magicnet_reqres_output_data_free(output_data);
+    }
     return res;
 }
 
@@ -2797,13 +2997,15 @@ int magicnet_client_read_new_packet(struct magicnet_client *client, struct magic
     magicnet_log("%s reading a new packet\n", __FUNCTION__);
 
     int total_size = 0;
-    packet_out->not_sent.tmp_buf = buffer_create();
-
     // DO we have at least FOUR bytes? it is required
     int unread_stream_bytes = magicnet_client_unread_bytes_count(client);
 
     // NOT A BUG!
-    if (unread_stream_bytes < PACKET_PACKET_SIZE_FIELD_SIZE)
+    if (unread_stream_bytes < 0)
+    {
+        return -1;
+    }
+    if ((size_t)unread_stream_bytes < PACKET_PACKET_SIZE_FIELD_SIZE)
     {
         // our peer SHould come back later and try again
         res = MAGICNET_ERROR_TRY_AGAIN;
@@ -2812,13 +3014,24 @@ int magicnet_client_read_new_packet(struct magicnet_client *client, struct magic
 
     // Packet size is part of the framing, not the signed payload.
     total_size = magicnet_read_int(client, NULL);
-    if (total_size < 0)
+    if (total_size < (int)(4 * sizeof(int) + SHA256_STRING_LENGTH))
     {
-        res = total_size;
+        res = -1;
+        goto out;
+    }
+
+    if (!packet_out->not_sent.tmp_buf)
+    {
+        packet_out->not_sent.tmp_buf = buffer_create();
+    }
+    if (!packet_out->not_sent.tmp_buf)
+    {
+        res = MAGICNET_ERROR_OUT_OF_MEMORY;
         goto out;
     }
 
     magicnet_signed_data(packet_out)->expected_size = total_size;
+    packet_out->not_sent.total_read_bytes = 0;
     client->packet_in_loading = packet_out;
 
     magicnet_log("%s received expected packet size %i\n", __FUNCTION__, (int)total_size);
@@ -2843,7 +3056,7 @@ bool magicnet_client_packet_loaded(struct magicnet_packet *packet)
 int magicnet_client_read_packet_login_protocol_identification(struct magicnet_client *client, struct magicnet_packet *packet_out)
 {
     int res = 0;
-    magicnet_log("%s .\n");
+    magicnet_log("%s .\n", __FUNCTION__);
     res = magicnet_client_preform_entry_protocol_read(client, packet_out);
     return res;
 }
@@ -2894,7 +3107,7 @@ bool magicnet_client_allowed_no_signature(struct magicnet_client *client, struct
         return true;
     }
 
-    return (magicnet_client_localhost(client)) || !magicnet_client_door_opened(client);
+    return magicnet_client_localhost(client);
 }
 int magicnet_client_read_incomplete_packet(struct magicnet_client *client, struct magicnet_packet *packet_out)
 {
@@ -2906,8 +3119,7 @@ int magicnet_client_read_incomplete_packet(struct magicnet_client *client, struc
 
     if (!packet_out)
     {
-        res = MAGICNET_ERROR_CRITICAL_ERROR;
-        goto out;
+        return MAGICNET_ERROR_CRITICAL_ERROR;
     }
 
     // Do we have enough bytes to read the incomplete packet?
@@ -2915,8 +3127,7 @@ int magicnet_client_read_incomplete_packet(struct magicnet_client *client, struc
     if (total_unread_stream_bytes < magicnet_signed_data(packet_out)->expected_size)
     {
         // Yes we dont have enough bytes we will fail the function and come back later
-        res = MAGICNET_ERROR_TRY_AGAIN;
-        goto out;
+        return total_unread_stream_bytes < 0 ? -1 : MAGICNET_ERROR_TRY_AGAIN;
     }
 
     // somewhere between here and the caller we lose the true packet id
@@ -2960,13 +3171,16 @@ int magicnet_client_read_incomplete_packet(struct magicnet_client *client, struc
         goto out;
     }
 
-#warning "YOU MUST COME BACK AND RE-ENABLE THIS FOR SECURITY PURPOSES, ITS DISABLED FOR NOW DUE TO FALSE POSITIVE"
-    // if (magicnet_client_packet_flags_are_private(packet_flags))
-    // {
-    //     magicnet_log("%s some flags designed for local use only have been sent down the network, the packet has been rejected.\n", __FUNCTION__);
-    //     res = -1;
-    //     goto out;
-    // }
+    if (magicnet_client_packet_flags_are_private(packet_flags))
+    {
+        res = -1;
+        goto out;
+    }
+
+    /* Set the type before decoding so error cleanup knows which pointers exist. */
+    magicnet_signed_data(packet_out)->id = packet_id;
+    magicnet_signed_data(packet_out)->type = packet_type;
+    magicnet_signed_data(packet_out)->flags = packet_flags;
 
     if (packet_flags & MAGICNET_PACKET_FLAG_CONTAINS_MY_COUNCIL_CERTIFICATE)
     {
@@ -3047,6 +3261,7 @@ int magicnet_client_read_incomplete_packet(struct magicnet_client *client, struc
 
     default:
         magicnet_log("%s unimplemented packet type=%x\n", __FUNCTION__, magicnet_signed_data(packet_out)->type);
+        res = -1;
     }
 
 #warning "disabled most of the packets we will re-enable them individually and test each one"
@@ -3164,13 +3379,18 @@ int magicnet_client_read_incomplete_packet(struct magicnet_client *client, struc
     magicnet_signed_data(packet_out)->type = packet_type;
     magicnet_signed_data(packet_out)->flags = packet_flags;
 
-    bool has_signature = false;
-
-    has_signature = magicnet_read_int(client, NULL);
+    int signature_present = magicnet_read_int(client, NULL);
+    if (signature_present != 0 && signature_present != 1)
+    {
+        res = -1;
+        goto out;
+    }
+    bool has_signature = signature_present == 1;
     if (!has_signature && !magicnet_client_allowed_no_signature(client, packet_out))
     {
         magicnet_log("%s only localhost clients are allowed to not sign packets. All remote packets must be signed!\n", __FUNCTION__);
-        return -1;
+        res = -1;
+        goto out;
     }
 
     if (has_signature)
@@ -3178,20 +3398,28 @@ int magicnet_client_read_incomplete_packet(struct magicnet_client *client, struc
         res = magicnet_read_bytes(client, &packet_out->pub_key, sizeof(packet_out->pub_key), NULL);
         if (res < 0)
         {
-            return res;
+            goto out;
         }
 
         res = magicnet_read_bytes(client, &packet_out->signature, sizeof(packet_out->signature), NULL);
         if (res < 0)
         {
-            return res;
+            goto out;
         }
     }
 
     res = magicnet_read_bytes(client, packet_out->datahash, sizeof(packet_out->datahash), NULL);
     if (res < 0)
     {
-        return -1;
+        res = -1;
+        goto out;
+    }
+
+    if (!memchr(packet_out->datahash, '\0', sizeof(packet_out->datahash)) ||
+        packet_out->not_sent.total_read_bytes != magicnet_signed_data(packet_out)->expected_size)
+    {
+        res = -1;
+        goto out;
     }
 
     if (magicnet_signed_data(packet_out)->type == MAGICNET_PACKET_TYPE_USER_DEFINED)
@@ -3220,7 +3448,8 @@ int magicnet_client_read_incomplete_packet(struct magicnet_client *client, struc
         if (res < 0)
         {
             magicnet_log("%s Failed to sign data with signature\n", __FUNCTION__);
-            return -1;
+            res = -1;
+            goto out;
         }
 
         magicnet_log("%s unsigned packet from localhost has now been signed with our signature\n", __FUNCTION__);
@@ -3234,12 +3463,9 @@ int magicnet_client_read_incomplete_packet(struct magicnet_client *client, struc
         if (res < 0)
         {
             magicnet_log("%s packet was signed incorrectly\n", __FUNCTION__);
-            return res;
+            goto out;
         }
     }
-
-    // Change this so it works in real time or remove and deprecate it..
-    packet_out->not_sent.total_read_bytes = magicnet_signed_data(packet_out)->expected_size;
 
 out:
 
@@ -4158,6 +4384,7 @@ int magicnet_client_write_packet(struct magicnet_client *client, struct magicnet
         break;
     default:
         magicnet_log("%s sending unimplemented packet type=%i", __FUNCTION__, magicnet_signed_data(packet)->type);
+        res = -1;
     }
 
 #warning "most  packets are disabled for this significant change"
@@ -4342,10 +4569,6 @@ int magicnet_client_write_packet(struct magicnet_client *client, struct magicnet
     // then we can flush and its on the way to the peer
     int packet_size = (int)magicnet_client_unflushed_bytes(client);
 
-    // Packet size must be decremented by the 4 byte integer size
-    // because this is already accounted for by the receving client
-    packet_size -= sizeof(packet_size);
-
     // We insert directly at the first byte of the stream
     // as the reading peer expects the first 4 bytes to be the total
     // size of the packet that is to be sent
@@ -4357,7 +4580,7 @@ int magicnet_client_write_packet(struct magicnet_client *client, struct magicnet
     }
 
     // Finally flush it to the peer
-    magicnet_client_flush(client);
+    res = magicnet_client_flush(client);
 
     // data is on its way..
 
@@ -4368,7 +4591,8 @@ out:
         // Invalid res? We need to kill this client connection as we
         // just broke the protocol, receiver is waiting on data from us we didnt send.
         // Its too late to send more data we will be out of sync
-        close(client->sock);
+        magicnet_client_close(client);
+        buffer_empty(client->unflushed_data);
 
         buffer_free(packet->not_sent.tmp_buf);
         packet->not_sent.tmp_buf = NULL;
@@ -4404,11 +4628,11 @@ int magicnet_client_connection_type(struct magicnet_client *client)
 
 MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * magicnet_tcp_network_connect(struct sockaddr_in addr, int flags, int communication_flags, const char *program_name)
 {
-    int sockfd = -1;
+    magicnet_socket_t sockfd = MAGICNET_INVALID_SOCKET;
     MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) *sclient = NULL;
     // socket create and varification
-    sockfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (sockfd == -1)
+    sockfd = magicnet_socket_create(AF_INET, SOCK_STREAM, 0);
+    if (sockfd == MAGICNET_INVALID_SOCKET)
     {
         return NULL;
     }
@@ -4417,22 +4641,24 @@ MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * magicnet_tcp_network_co
     timeout.tv_sec = MAGICNET_CLIENT_TIMEOUT_SECONDS;
     timeout.tv_usec = 0;
 
-    if (setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
-                   sizeof timeout) < 0)
+    if (magicnet_socket_set_timeout(sockfd, MAGICNET_CLIENT_TIMEOUT_SECONDS) < 0)
     {
         // magicnet_log("Failed to set socket timeout\n");
+        magicnet_socket_close(sockfd);
         return NULL;
     }
     int _true = 1;
-    if (setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &_true, sizeof(int)) < 0)
+    if (setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, (const char *)&_true, sizeof(int)) < 0)
     {
         magicnet_log("Failed to set socket reusable option\n");
+        magicnet_socket_close(sockfd);
         return NULL;
     }
 
     // connect the client socket to server socket
     if (connect(sockfd, (const struct sockaddr *)&addr, sizeof(addr)) != 0)
     {
+        magicnet_socket_close(sockfd);
         return NULL;
     }
 
@@ -4440,6 +4666,7 @@ MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * magicnet_tcp_network_co
     struct magicnet_client *mclient = magicnet_client_shared_hold(sclient);
     if (!mclient)
     {
+        magicnet_socket_close(sockfd);
         goto out;
     }
     mclient->sock = sockfd;
@@ -4449,18 +4676,17 @@ MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * magicnet_tcp_network_co
     mclient->max_bytes_send_per_second = MAGICNET_IDEAL_DATA_TRANSFER_BYTE_RATE_PER_SECOND;
     mclient->max_bytes_recv_per_second = MAGICNET_IDEAL_DATA_TRANSFER_BYTE_RATE_PER_SECOND;
     mclient->communication_flags = communication_flags;
-    mclient->events = vector_create(sizeof(struct magicnet_event *));
+    mclient->flags |= flags;
+    mclient->client_info = addr;
 
-    // Bit crappy, convert to integer then test...
-    // CHECK FOR INTEGER HERE
-    // if (strcmp(ip_address, "127.0.0.1") == 0)
-    // {
-    //     mclient->flags |= MAGICNET_CLIENT_FLAG_IS_LOCAL_HOST;
-    // }
+    if ((ntohl(addr.sin_addr.s_addr) >> 24) == 127)
+    {
+        mclient->flags |= MAGICNET_CLIENT_FLAG_IS_LOCAL_HOST;
+    }
 
     if (program_name)
     {
-        memcpy(mclient->program_name, program_name, sizeof(mclient->program_name));
+        snprintf(mclient->program_name, sizeof(mclient->program_name), "%s", program_name);
     }
 
     char *ip_address = inet_ntoa(addr.sin_addr);
@@ -4474,70 +4700,15 @@ out:
 }
 MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * magicnet_tcp_network_connect_for_ip(const char *ip_address, int port, int flags, const char *program_name)
 {
-    int sockfd;
-    struct sockaddr_in servaddr, cli;
-    MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) *sclient = NULL;
-    struct in_addr addr = {};
-    if (inet_aton(ip_address, &addr) == 0)
+    struct sockaddr_in addr = {0};
+    if (!ip_address || port <= 0 || port > 65535 ||
+        inet_pton(AF_INET, ip_address, &addr.sin_addr) != 1)
     {
         return NULL;
     }
-
-    // socket create and varification
-    sockfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (sockfd == -1)
-    {
-        return NULL;
-    }
-
-    bzero(&servaddr, sizeof(servaddr));
-
-    // assign IP, PORT
-    servaddr.sin_family = AF_INET;
-    servaddr.sin_addr = addr;
-    servaddr.sin_port = htons(port);
-
-    struct timeval timeout;
-    timeout.tv_sec = MAGICNET_CLIENT_TIMEOUT_SECONDS;
-    timeout.tv_usec = 0;
-
-    if (setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
-                   sizeof timeout) < 0)
-    {
-        // magicnet_log("Failed to set socket timeout\n");
-        return NULL;
-    }
-
-    int _true = 1;
-    if (setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &_true, sizeof(int)) < 0)
-    {
-        magicnet_log("Failed to set socket reusable option\n");
-        return NULL;
-    }
-
-    // connect the client socket to server socket
-    if (connect(sockfd, (const struct sockaddr *)&servaddr, sizeof(servaddr)) != 0)
-    {
-        return NULL;
-    }
-
-    // Creates and initializes the client.
-    sclient = magicnet_client_new();
-    if (!sclient)
-    {
-        return NULL;
-    }
-
-    struct magicnet_client *mclient = magicnet_client_shared_hold(sclient);
-    if (program_name)
-    {
-        memcpy(mclient->program_name, program_name, sizeof(mclient->program_name));
-    }
-
-    // Bind the socket id, if you dont do this its zero and will write to stdout lol
-    mclient->sock = sockfd;
-    magicnet_client_shared_release(sclient);
-    return sclient;
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    return magicnet_tcp_network_connect(addr, flags, 0, program_name);
 }
 
 MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * magicnet_connect_again_outgoing(struct magicnet_client *client, const char *program_name)
@@ -4647,11 +4818,25 @@ MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * magicnet_connect_for_ke
 }
 struct magicnet_packet *magicnet_recv_next_packet(struct magicnet_client *client, int *res_out)
 {
-    struct magicnet_packet *packet = magicnet_packet_new();
+    struct magicnet_packet *packet = client->packet_in_loading;
+    if (!packet)
+    {
+        packet = magicnet_packet_new();
+    }
+    if (!packet)
+    {
+        *res_out = MAGICNET_ERROR_OUT_OF_MEMORY;
+        return NULL;
+    }
     int res = magicnet_client_read_packet(client, packet);
     if (res < 0)
     {
-        magicnet_packet_free(packet);
+        if (res != MAGICNET_ERROR_TRY_AGAIN || client->packet_in_loading != packet)
+        {
+            if (client->packet_in_loading == packet)
+                client->packet_in_loading = NULL;
+            magicnet_packet_free(packet);
+        }
         packet = NULL;
     }
 
@@ -4716,7 +4901,7 @@ void magicnet_copy_packet_login_protocol_identification_packet(struct magicnet_p
     }
 
     // let's start with a simple memcpy and we will fill in the pointers later
-    memcpy(&magicnet_signed_data(packet_out)->payload.login_protocol_iden, &magicnet_signed_data(packet_in)->payload.login_protocol_iden, sizeof(&magicnet_signed_data(packet_out)->payload.login_protocol_iden));
+    memcpy(&magicnet_signed_data(packet_out)->payload.login_protocol_iden, &magicnet_signed_data(packet_in)->payload.login_protocol_iden, sizeof(magicnet_signed_data(packet_out)->payload.login_protocol_iden));
 
     // All has been copied except hte peers
     struct vector *known_peers_in = magicnet_signed_data(packet_in)->payload.login_protocol_iden.known_peers;
@@ -4873,6 +5058,7 @@ void magicnet_client_relay_packet_finished(struct magicnet_client *client, struc
 int magicnet_relay_packet_to_client(struct magicnet_client *client, struct magicnet_packet *packet)
 {
     int res = 0;
+    pthread_mutex_lock(&client->relay_mutex);
     // round robin type of setup here, looks decent.
     struct magicnet_packet *packet_out = &client->packets_for_client.packets[client->packets_for_client.pos_write % MAGICNET_MAX_AWAITING_PACKETS];
     if (!(magicnet_signed_data(packet_out)->flags & MAGICNET_PACKET_FLAG_IS_AVAILABLE_FOR_USE))
@@ -4885,9 +5071,13 @@ int magicnet_relay_packet_to_client(struct magicnet_client *client, struct magic
     magicnet_copy_packet(packet_out, packet);
 
     magicnet_signed_data(packet_out)->flags &= ~MAGICNET_PACKET_FLAG_IS_AVAILABLE_FOR_USE;
-    client->packets_for_client.pos_write++;
-    client->packets_for_client.total++;
+    client->packets_for_client.pos_write = (client->packets_for_client.pos_write + 1) % MAGICNET_MAX_AWAITING_PACKETS;
+    if (client->packets_for_client.total == MAGICNET_MAX_AWAITING_PACKETS)
+        client->packets_for_client.pos_read = (client->packets_for_client.pos_read + 1) % MAGICNET_MAX_AWAITING_PACKETS;
+    else
+        client->packets_for_client.total++;
 out:
+    pthread_mutex_unlock(&client->relay_mutex);
     return res;
 }
 
@@ -4901,34 +5091,36 @@ out:
 int magicnet_client_packets_for_client_flush(struct magicnet_client *client)
 {
     int res = 0;
+    pthread_mutex_lock(&client->relay_mutex);
+    size_t pending = client->packets_for_client.total;
+    pthread_mutex_unlock(&client->relay_mutex);
 
-    for (int i = 0; i < client->packets_for_client.total; i++)
+    for (size_t i = 0; i < pending; i++)
     {
-        struct magicnet_packet *packet = magicnet_client_next_packet_to_relay(client);
-        if (!packet)
+        struct magicnet_packet packet = {0};
+        pthread_mutex_lock(&client->relay_mutex);
+        if (client->packets_for_client.total == 0)
         {
-            // brak might be better but im not sure yet..
-            // possibly the packets are scattered around the indexes.
-            continue;
-        }
-
-        res = magicnet_client_write_packet(client, packet, MAGICNET_PACKET_FLAG_MUST_BE_SIGNED);
-        if (res < 0)
-        {
-            // I/O problem we are done.
+            pthread_mutex_unlock(&client->relay_mutex);
             break;
         }
+        struct magicnet_packet *slot = &client->packets_for_client.packets[client->packets_for_client.pos_read];
+        /* Transfer ownership while locked, then perform socket I/O unlocked. */
+        packet = *slot;
+        memset(slot, 0, sizeof(*slot));
+        magicnet_signed_data(slot)->flags = MAGICNET_PACKET_FLAG_IS_AVAILABLE_FOR_USE;
+        client->packets_for_client.pos_read = (client->packets_for_client.pos_read + 1) % MAGICNET_MAX_AWAITING_PACKETS;
+        client->packets_for_client.total--;
+        pthread_mutex_unlock(&client->relay_mutex);
 
-        // We are done with the packet itsprocessed..
-        magicnet_client_relay_packet_finished(client, packet);
+        res = magicnet_client_write_packet(client, &packet, MAGICNET_PACKET_FLAG_MUST_BE_SIGNED);
+        magicnet_free_packet_pointers(&packet);
+        if (res < 0)
+            break;
     }
-
-    client->packets_for_client.pos_read = 0;
-    client->packets_for_client.pos_write = 0;
-    client->packets_for_client.total = 0;
-
     return res;
 }
+
 void magicnet_server_relay_packets_to_clients_vec(struct vector *sclients_vec, struct magicnet_packet *packet)
 {
     vector_set_peek_pointer(sclients_vec, 0);
@@ -5455,6 +5647,10 @@ out:
 
 int magicnet_client_process_request(struct magicnet_client *client, struct magicnet_packet *packet)
 {
+    if (!magicnet_client_localhost(client))
+    {
+        return MAGICNET_ERROR_SECURITY_RISK;
+    }
     int res = 0;
     int id = magicnet_signed_data(packet)->payload.request.id;
     int flags = magicnet_signed_data(packet)->payload.request.flags;
@@ -5486,11 +5682,13 @@ out:
     return res;
 }
 
-#warning "COME BACK TO THIS TO ENSURE REMOTE CLIENTS CANNOT PUSH RESPONSES TO US SECURITY MEASURE"
 int magicnet_client_process_request_response(struct magicnet_client *client, struct magicnet_packet *packet)
 {
+    if (!magicnet_client_localhost(client))
+    {
+        return MAGICNET_ERROR_SECURITY_RISK;
+    }
     int res = 0;
-    struct magicnet_packet *packet_to_respond = magicnet_packet_new();
     int request_id = magicnet_signed_data(packet)->payload.request_response.id;
     int request_type = magicnet_signed_data(packet)->payload.request_response.type;
     int request_signal_id = magicnet_signed_data(packet)->payload.request_response.signal_id;
@@ -5529,6 +5727,8 @@ int magicnet_client_process_request_response(struct magicnet_client *client, str
     // they can pop when they are ready
 
 out:
+    /* The response borrows packet data; response_push cloned that data. */
+    free(reqres_res);
     return res;
 }
 
@@ -5716,6 +5916,12 @@ int magicnet_client_entry_protocol_read_known_clients(struct magicnet_client *cl
         res = total_peers;
         goto out;
     }
+    if ((size_t)total_peers > MAGICNET_MAX_LOGIN_PROTOCOL_ENTRY_BYTES / (sizeof(struct in_addr) + sizeof(struct key)) ||
+        !magicnet_client_can_read_bytes(client, (size_t)total_peers * (sizeof(struct in_addr) + sizeof(struct key))))
+    {
+        res = -1;
+        goto out;
+    }
 
     for (int i = 0; i < total_peers; i++)
     {
@@ -5726,10 +5932,11 @@ int magicnet_client_entry_protocol_read_known_clients(struct magicnet_client *cl
             goto out;
         }
 
-        struct in_addr s_addr;
-        res = magicnet_read_bytes(client, &s_addr, sizeof(s_addr), NULL);
+        struct in_addr peer_address;
+        res = magicnet_read_bytes(client, &peer_address, sizeof(peer_address), NULL);
         if (res < 0)
         {
+            free(peer_info);
             goto out;
         }
 
@@ -5737,17 +5944,25 @@ int magicnet_client_entry_protocol_read_known_clients(struct magicnet_client *cl
         res = magicnet_read_bytes(client, &key, sizeof(key), NULL);
         if (res < 0)
         {
+            free(peer_info);
             goto out;
         }
 
         char ip_str[MAGICNET_MAX_IP_STRING_SIZE] = {0};
         // Convert the in_addr to a string
-        inet_ntop(AF_INET, &s_addr, ip_str, INET_ADDRSTRLEN);
+        inet_ntop(AF_INET, &peer_address, ip_str, INET_ADDRSTRLEN);
         peer_info->key = key;
         strncpy(peer_info->ip_address, ip_str, MAGICNET_MAX_IP_STRING_SIZE);
 
         // push to the vector
+        int previous_count = vector_count(known_peer_vector);
         vector_push(known_peer_vector, &peer_info);
+        if (vector_count(known_peer_vector) != previous_count + 1)
+        {
+            free(peer_info);
+            res = MAGICNET_ERROR_OUT_OF_MEMORY;
+            goto out;
+        }
     }
 
 out:
@@ -5780,6 +5995,12 @@ int magicnet_read_peer_info(struct magicnet_client *client, int *peer_info_state
     res = magicnet_read_bytes(client, peer_info->email, sizeof(peer_info->email), store_in_buf);
     if (res < 0)
     {
+        goto out;
+    }
+    if (!memchr(peer_info->name, '\0', sizeof(peer_info->name)) ||
+        !memchr(peer_info->email, '\0', sizeof(peer_info->email)))
+    {
+        res = -1;
         goto out;
     }
 
@@ -6061,6 +6282,7 @@ int magicnet_client_preform_entry_protocol_post_read_process_peer(struct magicne
     client->peer_info = *peer_info;
 
 out:
+    buffer_free(signed_data_buffer);
     return res;
 }
 int magicnet_client_preform_entry_protocol_post_read_process(struct magicnet_client *client, struct magicnet_packet *packet)
@@ -6134,6 +6356,10 @@ out:
         // All okay? then the peer completed the login protocol on our side
         // The peer successfully authenticated themselves to us.
         client->states.flags |= MAGICNET_CLIENT_STATE_FLAG_PEER_COMPLETED_LOGIN_PROTOCOL;
+        memcpy(client->program_name, magicnet_signed_data(packet)->payload.login_protocol_iden.program_name,
+               sizeof(client->program_name));
+        client->communication_flags = magicnet_signed_data(packet)->payload.login_protocol_iden.communication_flags;
+        client->signal_id = magicnet_signed_data(packet)->payload.login_protocol_iden.signal_id;
 
         magicnet_log("%s peer has completed his side of the login protocol\n", __FUNCTION__);
     }
@@ -6189,6 +6415,11 @@ int magicnet_client_preform_entry_protocol_read(struct magicnet_client *client, 
     {
         goto out;
     }
+    if (!memchr(program_name, '\0', sizeof(program_name)))
+    {
+        res = -1;
+        goto out;
+    }
 
     // Lets read what the client says our ip address is.
     res = magicnet_read_bytes(client, &client->my_ip_address_to_client, sizeof(client->my_ip_address_to_client), NULL);
@@ -6196,11 +6427,16 @@ int magicnet_client_preform_entry_protocol_read(struct magicnet_client *client, 
     {
         goto out;
     }
+    if (!memchr(client->my_ip_address_to_client, '\0', sizeof(client->my_ip_address_to_client)))
+    {
+        res = -1;
+        goto out;
+    }
 
     int peer_info_state = -1;
 
     // Read the peer information into the packet for later processing..
-    struct magicnet_peer_information *peer_info_in = &magicnet_signed_data(packet)->payload.login_protocol_iden.peer_info;
+    struct magicnet_peer_information *peer_info_in = &magicnet_signed_data(packet)->payload.login_protocol_iden.peer_info.info;
     char *peer_info_hash_in = magicnet_signed_data(packet)->payload.login_protocol_iden.peer_info.hash_of_info;
     struct signature *peer_info_sig_in = &magicnet_signed_data(packet)->payload.login_protocol_iden.peer_info.signature;
 
@@ -6216,6 +6452,10 @@ int magicnet_client_preform_entry_protocol_read(struct magicnet_client *client, 
     {
         goto out;
     }
+
+    memcpy(magicnet_signed_data(packet)->payload.login_protocol_iden.program_name, program_name, sizeof(program_name));
+    magicnet_signed_data(packet)->payload.login_protocol_iden.signal_id = signal_id;
+    magicnet_signed_data(packet)->payload.login_protocol_iden.communication_flags = communication_flags;
 
 out:
 
@@ -6696,6 +6936,7 @@ out:
 int magicnet_client_poll_read_packet_finish_reading_and_process(struct magicnet_client *client, PROCESS_PACKET_FUNCTION process_packet_func)
 {
     int res = 0;
+    struct magicnet_packet *packet = client->packet_in_loading;
     if (!client->packet_in_loading)
     {
         res = MAGICNET_ERROR_CRITICAL_ERROR;
@@ -6703,7 +6944,6 @@ int magicnet_client_poll_read_packet_finish_reading_and_process(struct magicnet_
     }
 
     // Must make it local as it can be changed when packet is loaded
-    struct magicnet_packet *packet = client->packet_in_loading;
     res = magicnet_client_read_packet(client, packet);
     if (res < 0)
     {
@@ -6720,7 +6960,7 @@ int magicnet_client_poll_read_packet_finish_reading_and_process(struct magicnet_
     res = magicnet_packet_allowed_to_be_processed(client, packet);
     if (res < 0)
     {
-        magicnet_log("%s packet refused\n");
+        magicnet_log("%s packet refused\n", __FUNCTION__);
         goto out;
     }
 
@@ -6734,6 +6974,10 @@ int magicnet_client_poll_read_packet_finish_reading_and_process(struct magicnet_
     client->last_packet_received = time(NULL);
 
 out:
+    if (packet && client->packet_in_loading != packet)
+    {
+        magicnet_packet_free(packet);
+    }
     return res;
 }
 
@@ -6832,6 +7076,7 @@ int magicnet_client_open_door(struct magicnet_client *client)
     magicnet_signed_data(packet)->payload.open_door.door_key = door_key;
 
     res = magicnet_client_write_packet(client, packet, send_flags);
+    magicnet_packet_free(packet);
     if (res < 0)
     {
         goto out;
@@ -6959,27 +7204,26 @@ int magicnet_client_thread_poll(struct magicnet_nthread_action *action)
 
     // +1
     struct magicnet_client *client = magicnet_shared_mutex_obj_owner_hold(client_shared);
+    if (!client)
+        return -1;
     res = magicnet_client_poll(client, magicnet_server_poll_client_process);
     // -1
     magicnet_shared_mutex_obj_owner_release(client_shared);
 
-    if (res < 0)
-    {
-        // already held from the creation of this thread
-        // If the res is below zero that thread shall end, given this case we release
-        // the final pointer that wsas held during the client push to the thread
-        // shall it not be held else where then the memory shall be freed of the client.
-        magicnet_shared_mutex_obj_owner_release(client_shared);
-    }
     return res;
+}
+
+static void magicnet_client_thread_poll_free(struct magicnet_nthread_action *action, void *private_data)
+{
+    /* Release the action's owner on normal completion and pool shutdown. */
+    magicnet_shared_mutex_obj_owner_release(private_data);
 }
 
 int magicnet_client_reqres_begin_polling(struct magicnet_client *client)
 {
     // Pushes the reqres poll thread action so it runs on its own thread
     // in the thread pool.
-    magicnet_reqres_begin_polling(client->reqres);
-    return 0;
+    return magicnet_reqres_begin_polling(client->reqres);
 }
 
 int magicnet_server_client_push(MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) * client_shared)
@@ -7027,8 +7271,9 @@ int magicnet_client_push(MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) 
     // the thread doesnt end until it returns a negative value.
 
     // RELEASE IS DONE IN THE THREAD ITS SELF UPON COMPLETION!
-    magicnet_shared_mutex_obj_owner_hold(client_shared);
-    thread_action = magicnet_threads_action_new(magicnet_client_thread_poll, client_shared, NULL);
+    if (!magicnet_shared_mutex_obj_owner_hold(client_shared))
+        return -1;
+    thread_action = magicnet_threads_action_new(magicnet_client_thread_poll, client_shared, magicnet_client_thread_poll_free);
     if (!thread_action)
     {
         magicnet_shared_mutex_obj_owner_release(client_shared);
@@ -7190,7 +7435,7 @@ out:
 int magicnet_server_process_login_protocol_identification_packet(struct magicnet_client *client, struct magicnet_packet *packet)
 {
     int res = 0;
-    magicnet_log("%s Received login packet from this client \n");
+    magicnet_log("%s Received login packet from this client \n", __FUNCTION__);
     // slight lag.. today..
     res = magicnet_client_preform_entry_protocol_post_read_process(client, packet);
     return res;
@@ -7203,14 +7448,13 @@ int magicnet_packet_allowed_to_be_processed(struct magicnet_client *sending_clie
         // We haven't received the login protocol yet, so we expect this to be
         // a login protocol packet if not we will drop it.
         // LIKELY NEED TO ACCEPT MORE PACKET TYPES HERE,, THAT WAS THE BUG I BELIEVE... FIX LATER.
-        if (magicnet_signed_data(packet)->type != MAGICNET_PACKET_TYPE_LOGIN_PROTOCOL_IDENTIFICATION_PACKET)
+        if (!magicnet_client_unsigned_packet_allowed(packet))
         {
             magicnet_log("%s client sent packet before authenticating, dropping..\n", __FUNCTION__);
 
             // We won't treat this as an error as such but it wont be accepted.
             // they will time out soon if they dont follow the rules.
-            //   return -EIO;
-            // DISABLED FOR NOW WHILE I FIND OUT WHAT HAPPEND...
+            return MAGICNET_ERROR_SECURITY_RISK;
         }
     }
 
@@ -7234,6 +7478,7 @@ int magicnet_client_open_door_ack(struct magicnet_client *client, struct magicne
 
     // We have the cknowledgement packet sent it to them
     res = magicnet_client_write_packet(client, ack_packet, 0);
+    magicnet_packet_free(ack_packet);
     // The acknowledgement was sent.
 out:
     return res;
@@ -7369,7 +7614,7 @@ int magicnet_default_poll_packet_process(struct magicnet_client *client, struct 
     res = magicnet_packet_allowed_to_be_processed(client, packet);
     if (res < 0)
     {
-        magicnet_log("%s sending client isn't allowed to process this packet at least for now\n");
+        magicnet_log("%s sending client isn't allowed to process this packet at least for now\n", __FUNCTION__);
         goto out;
     }
 
@@ -7441,8 +7686,9 @@ void magicnet_server_client_reqres_responses_process(struct magicnet_client *cli
                 // Alright lets send this to the local client so it knows the response
                 // from its initial request
                 magicnet_client_write_packet(client, packet, 0);
-                // DONE!
+                magicnet_packet_free(packet);
             }
+            magicnet_reqres_response_free(reqres_res);
         }
     }
 
@@ -7716,7 +7962,7 @@ void *magicnet_client_thread(void *_client)
 bool magicnet_server_is_accepted_connection_connected(struct magicnet_server *server, const char *ip_address)
 {
     struct in_addr addr = {};
-    if (inet_aton(ip_address, &addr) == 0)
+    if (inet_pton(AF_INET, ip_address, &addr) != 1)
     {
         return false;
     }
@@ -7745,7 +7991,7 @@ bool magicnet_server_is_accepted_connection_connected(struct magicnet_server *se
 bool magicnet_server_is_outgoing_connection_connected(struct magicnet_server *server, const char *ip_address)
 {
     struct in_addr addr = {};
-    if (inet_aton(ip_address, &addr) == 0)
+    if (inet_pton(AF_INET, ip_address, &addr) != 1)
     {
         return false;
     }
@@ -8476,10 +8722,12 @@ int magicnet_server_process(struct magicnet_server *server)
 }
 void *magicnet_server_thread(void *_server)
 {
+#ifndef _WIN32
     sigset_t set;
     sigemptyset(&set);
     sigaddset(&set, SIGINT);
     pthread_sigmask(SIG_BLOCK, &set, NULL);
+#endif
 
     bool server_shutting_down = false;
     struct magicnet_server *server = _server;
@@ -8503,6 +8751,7 @@ void *magicnet_server_thread(void *_server)
     magicnet_server_lock(server);
     magicnet_server_remove_thread(server, pthread_self());
     magicnet_server_unlock(server);
+    return NULL;
 }
 
 int magicnet_network_thread_start(struct magicnet_server *server)

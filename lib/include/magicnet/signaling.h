@@ -1,6 +1,7 @@
 #ifndef MAGICNET_SIGNALING_H
 #define MAGICNET_SIGNALING_H
 #include <pthread.h>
+#include <time.h>
 #include <semaphore.h>
 #include <stdbool.h>
 
@@ -22,6 +23,8 @@ struct magicnet_posted_data
     void* data;
     // Size of the data
     size_t size;
+    // Optional destructor for an owned payload that no waiter consumed.
+    void (*cleanup)(void *data);
 };
 
 struct magicnet_signal
@@ -36,6 +39,9 @@ struct magicnet_signal
     pthread_rwlock_t signal_lock;
     sem_t sem;
     bool free;
+    bool cancelled;
+    // A released slot cannot be recycled until its previous waiters have left.
+    unsigned int waiters;
 };
 
 
@@ -56,6 +62,8 @@ int magicnet_signal_wait_timed(struct magicnet_signal *signal, int seconds, void
 int magicnet_signal_post(struct magicnet_signal *signal, void *data, size_t size, int flags);
 int magicnet_signal_post_for_signal(int signal_id, const char* signal_type, void* data, size_t size, int flags);
 int magicnet_signal_post_for_signal_desc(struct magicnet_signal_desc* signal_desc, void* data, size_t size, int flags);
+// Ownership transfers only on success; a successful wait with data_out takes it.
+int magicnet_signal_post_for_signal_desc_owned(struct magicnet_signal_desc *signal_desc, void *data, size_t size, void (*cleanup)(void *));
 bool magicnet_signal_desc_valid(struct magicnet_signal_desc* signal_desc);
 
 void magicnet_signal_release(struct magicnet_signal* signal);

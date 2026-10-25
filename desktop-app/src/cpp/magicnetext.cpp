@@ -30,6 +30,7 @@ void *LibMagicNetGetPointer(int index)
   if (pointer_map.find(index) == pointer_map.end())
   {
     Nan::ThrowError("The index is not a pointer");
+    return nullptr;
   }
   return pointer_map[index];
 }
@@ -56,6 +57,7 @@ void LibMagicNetCreateProgram(const Nan::FunctionCallbackInfo<v8::Value> &info)
   if (!program)
   {
     Nan::ThrowTypeError("Failed to create a new program instance is the magicnet server running");
+    return;
   }
   int index = LibMagicNetPushPointer(program);
 
@@ -83,7 +85,7 @@ void LibMagicNet_Init(const Nan::FunctionCallbackInfo<v8::Value> &info)
   int flags = info[0]->NumberValue(Nan::GetCurrentContext()).FromJust();
 
   // Initialize the magicnet library
-  int res = magicnet_init(flags);
+  int res = magicnet_init(flags, 1);
   v8::Local<v8::Number> res_num = Nan::New(res);
   info.GetReturnValue().Set(res_num);
 }
@@ -122,6 +124,7 @@ void LibMagicNetNextEvent(const Nan::FunctionCallbackInfo<v8::Value> &info)
 
   // Get the program pointer from the map
   struct magicnet_program *program = static_cast<struct magicnet_program *>(LibMagicNetGetPointer(index));
+  if (!program) return;
 
   // Get the next event
   struct magicnet_event *event = magicnet_next_event(program);
@@ -156,6 +159,9 @@ void LibMagicNetNextEvent(const Nan::FunctionCallbackInfo<v8::Value> &info)
 
   // Return the JS object
   info.GetReturnValue().Set(jsEvent);
+  // The JavaScript object contains a snapshot; no API needs the native event.
+  pointer_map.erase(eventIndex);
+  magicnet_event_release(event);
 }
 
 void Init(v8::Local<v8::Object> exports)

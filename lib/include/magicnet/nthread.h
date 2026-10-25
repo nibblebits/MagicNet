@@ -1,6 +1,7 @@
 #ifndef MAGICNET_NTHREAD_H
 #define MAGICNET_NTHREAD_H
 #include <pthread.h>
+#include <stdbool.h>
 #include <unistd.h>
 
 #include "vector.h"
@@ -39,7 +40,8 @@ struct magicnet_nthread_action
 
 enum
 {
-    MAGICNET_NTHREAD_FLAG_RUNNING = 0b00000001
+    MAGICNET_NTHREAD_FLAG_RUNNING = 0b00000001,
+    MAGICNET_NTHREAD_FLAG_STOP_REQUESTED = 0b00000010
 };
 
 struct magicnet_nthread_thread
@@ -76,6 +78,8 @@ struct magicnet_nthread
 
     //  Lock, for pushes to the threads vector
     pthread_mutex_t mutex;
+    bool shutting_down;
+    pthread_t shutdown_thread;
 };
 
 /**
@@ -89,5 +93,6 @@ int magicnet_threads_push_action_to_thread(struct magicnet_nthread_thread* threa
 struct magicnet_nthread_action *magicnet_threads_action_new(MAGICNET_NTHREAD_POLL_FUNCTION poll_function, void *private_data, MAGICNET_NTHREAD_FREE_PRIVATE_FUNCTION free_private);
 int magicnet_nthread_thread_start(struct magicnet_nthread_thread* thread);
 int magicnet_threads_init(int t_threads);
+void magicnet_threads_shutdown(void);
 
 #endif

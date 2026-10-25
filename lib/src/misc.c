@@ -4,9 +4,18 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
+#include "misc.h"
+#include "config.h"
+
+const char *magicnet_home_directory(void)
+{
+    const char *home = getenv(MAGICNET_DATA_BASE_DIRECTORY_ENV);
+#ifdef _WIN32
+    if (!home || !*home)
+        home = getenv("USERPROFILE");
+#endif
+    return home && *home ? home : NULL;
+}
 
 
 long hash_number(const char *hash)
@@ -85,16 +94,14 @@ bool is_hex(const char *str, size_t max_size)
 
 void bin2hex(char *input, size_t input_size, char *output)
 {
-    int loop = 0;
-    int i = 0;
-    while (loop < input_size)
+    static const char digits[] = "0123456789ABCDEF";
+    for (size_t i = 0; i < input_size; i++)
     {
-        sprintf((char *)(output + i), "%02X", input[loop]);
-        loop += 1;
-        i += 2;
+        unsigned char byte = (unsigned char)input[i];
+        output[2 * i] = digits[byte >> 4];
+        output[2 * i + 1] = digits[byte & 15];
     }
-    //marking the end of the string
-    output[i++] = '\0';
+    output[2 * input_size] = '\0';
 }
 
 
@@ -121,7 +128,8 @@ int hex2bin(unsigned char *data, const unsigned char *hexstring, unsigned int le
     char *endptr;
     size_t count = 0;
 
-    if ((hexstring[0] == '\0') || (strlen(hexstring) % 2)) {
+    if (!data || !hexstring || len > SIZE_MAX / 2 ||
+        strnlen((const char *)hexstring, (size_t)len * 2 + 1) != (size_t)len * 2 || !len) {
         //hexstring contains no data
         //or hexstring has an odd length
         return -1;

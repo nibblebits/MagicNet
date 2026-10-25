@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 struct magicnet_nthread *nthread = NULL;
+static pthread_mutex_t nthread_lifecycle_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t nthread_shutdown_complete = PTHREAD_COND_INITIALIZER;
 
 // fwd declared..
 void magicnet_threads_action_free(struct magicnet_nthread_action *action);
@@ -27,7 +29,8 @@ int magicnet_threads_nthread_init()
     }
 
     // initialize the mutex
-    pthread_mutex_init(&nthread->mutex, NULL);
+    if (pthread_mutex_init(&nthread->mutex, NULL) != 0)
+        res = -1;
 
 out:
     if (res < 0)
@@ -61,10 +64,15 @@ int magicnet_thread_new(struct magicnet_nthread_thread **thread_out)
     thread->actions = vector_create(sizeof(struct magicnet_nthread_action *));
     if (!thread->actions)
     {
+        res = -1;
         goto out;
     }
     // Initialize the mutex
-    pthread_mutex_init(&thread->thread.mutex, NULL);
+    if (pthread_mutex_init(&thread->thread.mutex, NULL) != 0)
+    {
+        res = -1;
+        goto out;
+    }
 
     // Push to the threads vector.
     pthread_mutex_lock(&nthread->mutex);
@@ -117,6 +125,14 @@ int magicnet_threads_begin(int t_threads)
 int magicnet_threads_init(int t_threads)
 {
     int res = 0;
+    if (t_threads <= 0)
+        return -1;
+    pthread_mutex_lock(&nthread_lifecycle_mutex);
+    if (nthread)
+    {
+        pthread_mutex_unlock(&nthread_lifecycle_mutex);
+        return -1;
+    }
 
     // initialize the root structure
     res = magicnet_threads_nthread_init();
@@ -130,11 +146,80 @@ int magicnet_threads_init(int t_threads)
     res = magicnet_threads_begin(t_threads);
     if (res < 0)
     {
-        magicnet_log("%s problem starting the threads\n");
+        magicnet_log("%s problem starting the threads\n", __FUNCTION__);
         goto out;
     }
 out:
+    pthread_mutex_unlock(&nthread_lifecycle_mutex);
+    if (res < 0)
+        magicnet_threads_shutdown();
     return res;
+}
+
+void magicnet_threads_shutdown(void)
+{
+    pthread_mutex_lock(&nthread_lifecycle_mutex);
+    if (nthread)
+    {
+        bool called_from_worker = false;
+        for (int i = 0; i < vector_count(nthread->threads); i++)
+        {
+            struct magicnet_nthread_thread *thread = vector_peek_ptr_at(nthread->threads, i);
+            if ((thread->flags & MAGICNET_NTHREAD_FLAG_RUNNING) && pthread_equal(thread->thread.id, pthread_self()))
+                called_from_worker = true;
+        }
+        if (called_from_worker || (nthread->shutting_down && pthread_equal(nthread->shutdown_thread, pthread_self())))
+        {
+            // A worker cannot join itself, and cleanup callbacks may reenter.
+            pthread_mutex_unlock(&nthread_lifecycle_mutex);
+            return;
+        }
+    }
+    while (nthread && nthread->shutting_down)
+        pthread_cond_wait(&nthread_shutdown_complete, &nthread_lifecycle_mutex);
+    if (!nthread)
+    {
+        pthread_mutex_unlock(&nthread_lifecycle_mutex);
+        return;
+    }
+    struct magicnet_nthread *pool = nthread;
+    pool->shutting_down = true;
+    pool->shutdown_thread = pthread_self();
+    for (int i = 0; i < vector_count(pool->threads); i++)
+    {
+        struct magicnet_nthread_thread *thread = vector_peek_ptr_at(pool->threads, i);
+        pthread_mutex_lock(&thread->thread.mutex);
+        thread->flags |= MAGICNET_NTHREAD_FLAG_STOP_REQUESTED;
+        pthread_mutex_unlock(&thread->thread.mutex);
+    }
+    pthread_mutex_unlock(&nthread_lifecycle_mutex);
+
+    for (int i = 0; i < vector_count(pool->threads); i++)
+    {
+        struct magicnet_nthread_thread *thread = vector_peek_ptr_at(pool->threads, i);
+        if (thread->flags & MAGICNET_NTHREAD_FLAG_RUNNING)
+            pthread_join(thread->thread.id, NULL);
+    }
+    for (int i = 0; i < vector_count(pool->threads); i++)
+    {
+        struct magicnet_nthread_thread *thread = vector_peek_ptr_at(pool->threads, i);
+        while (!vector_empty(thread->actions))
+            magicnet_threads_action_free(vector_front_ptr_pop(thread->actions));
+    }
+    pthread_mutex_lock(&nthread_lifecycle_mutex);
+    for (int i = 0; i < vector_count(pool->threads); i++)
+    {
+        struct magicnet_nthread_thread *thread = vector_peek_ptr_at(pool->threads, i);
+        vector_free(thread->actions);
+        pthread_mutex_destroy(&thread->thread.mutex);
+        free(thread);
+    }
+    nthread = NULL;
+    vector_free(pool->threads);
+    pthread_mutex_destroy(&pool->mutex);
+    free(pool);
+    pthread_cond_broadcast(&nthread_shutdown_complete);
+    pthread_mutex_unlock(&nthread_lifecycle_mutex);
 }
 
 void *magicnet_nthread_thread_pthread_function(void *nthread_ptr)
@@ -143,8 +228,11 @@ void *magicnet_nthread_thread_pthread_function(void *nthread_ptr)
 
     while (1)
     {
-        // Infinite loop for these threads, with a little sleeping
-        // come back later to add ability to shut them down
+        pthread_mutex_lock(&thread->thread.mutex);
+        bool stopping = thread->flags & MAGICNET_NTHREAD_FLAG_STOP_REQUESTED;
+        pthread_mutex_unlock(&thread->thread.mutex);
+        if (stopping)
+            break;
 
         int index = 0;
         while (1)
@@ -152,6 +240,11 @@ void *magicnet_nthread_thread_pthread_function(void *nthread_ptr)
             struct magicnet_nthread_action *action = NULL;
 
             pthread_mutex_lock(&thread->thread.mutex);
+            if (thread->flags & MAGICNET_NTHREAD_FLAG_STOP_REQUESTED)
+            {
+                pthread_mutex_unlock(&thread->thread.mutex);
+                break;
+            }
             int count = vector_count(thread->actions);
             if (index >= count)
             {
@@ -210,8 +303,9 @@ int magicnet_nthread_thread_start(struct magicnet_nthread_thread *thread)
     res = pthread_create(&thread->thread.id, NULL,
                          magicnet_nthread_thread_pthread_function, thread);
 
-    if (res < 0)
+    if (res != 0)
     {
+        res = -1;
         goto out;
     }
     thread->flags |= MAGICNET_NTHREAD_FLAG_RUNNING;
@@ -256,9 +350,29 @@ int _magicnet_threads_push_action_to_thread(struct magicnet_nthread_thread *thre
 int magicnet_threads_push_action_to_thread(struct magicnet_nthread_thread *thread, struct magicnet_nthread_action *action)
 {
     int res = 0;
+    if (!thread || !action || !action->poll)
+        return -1;
+    pthread_mutex_lock(&nthread_lifecycle_mutex);
+    if (!nthread || nthread->shutting_down)
+    {
+        pthread_mutex_unlock(&nthread_lifecycle_mutex);
+        return -1;
+    }
+    bool registered = false;
+    for (int i = 0; i < vector_count(nthread->threads); i++)
+    {
+        if (vector_peek_ptr_at(nthread->threads, i) == thread)
+            registered = true;
+    }
+    if (!registered)
+    {
+        pthread_mutex_unlock(&nthread_lifecycle_mutex);
+        return -1;
+    }
     pthread_mutex_lock(&thread->thread.mutex);
     res = _magicnet_threads_push_action_to_thread(thread, action);
     pthread_mutex_unlock(&thread->thread.mutex);
+    pthread_mutex_unlock(&nthread_lifecycle_mutex);
     return res;
 }
 
@@ -266,6 +380,8 @@ struct magicnet_nthread_thread *_magicnet_threads_next_thread_for_push()
 {
     struct magicnet_nthread_thread *thread = NULL;
 
+    if (!nthread)
+        return NULL;
     size_t count = vector_count(nthread->threads);
     if (count == 0)
     {
@@ -274,10 +390,8 @@ struct magicnet_nthread_thread *_magicnet_threads_next_thread_for_push()
 
     size_t index = nthread->next_thread_index_push;
     if (index >= count)
-    {
         index = 0;
-        nthread->next_thread_index_push = 1;
-    }
+    nthread->next_thread_index_push = (index + 1) % count;
 
     thread = (struct magicnet_nthread_thread *)vector_peek_ptr_at(nthread->threads, index);
     if (!thread)
@@ -293,25 +407,46 @@ struct magicnet_nthread_thread *_magicnet_threads_next_thread_for_push()
 struct magicnet_nthread_thread *magicnet_threads_next_thread_for_push()
 {
     struct magicnet_nthread_thread *thread = NULL;
+    pthread_mutex_lock(&nthread_lifecycle_mutex);
+    if (!nthread || nthread->shutting_down)
+    {
+        pthread_mutex_unlock(&nthread_lifecycle_mutex);
+        return NULL;
+    }
     pthread_mutex_lock(&nthread->mutex);
     thread = _magicnet_threads_next_thread_for_push();
     pthread_mutex_unlock(&nthread->mutex);
+    pthread_mutex_unlock(&nthread_lifecycle_mutex);
     return thread;
 }
 
 int magicnet_threads_push_action(struct magicnet_nthread_action *action)
 {
     int res = 0;
+    if (!action || !action->poll)
+        return -1;
+    pthread_mutex_lock(&nthread_lifecycle_mutex);
+    if (!nthread || nthread->shutting_down)
+    {
+        pthread_mutex_unlock(&nthread_lifecycle_mutex);
+        return -1;
+    }
     pthread_mutex_lock(&nthread->mutex);
     struct magicnet_nthread_thread *thread = _magicnet_threads_next_thread_for_push();
-    if (!nthread)
+    if (!thread)
     {
         pthread_mutex_unlock(&nthread->mutex);
+        pthread_mutex_unlock(&nthread_lifecycle_mutex);
         return -1;
     }
 
+    // The root mutex protects the thread list, while the selected worker's
+    // mutex protects its action vector against polling and other producers.
+    pthread_mutex_lock(&thread->thread.mutex);
     res = _magicnet_threads_push_action_to_thread(thread, action);
+    pthread_mutex_unlock(&thread->thread.mutex);
     pthread_mutex_unlock(&nthread->mutex);
+    pthread_mutex_unlock(&nthread_lifecycle_mutex);
 
     return res;
 }

@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <pthread.h>
+#include <stdbool.h>
 #include "signaling.h"
 
 
@@ -71,6 +72,8 @@ struct magicnet_reqres
 
     void* private;
     pthread_mutex_t mutex;
+    bool polling;
+    bool closing;
 };
 
 // Request response system, allowing local host clients to request information from the local server
@@ -121,6 +124,7 @@ struct magicnet_reqres_request* magicnet_reqres_request_clone(struct magicnet_re
 void magicnet_reqres_request_free(struct magicnet_reqres_request* req);
 struct magicnet_reqres_response *magicnet_reqres_response_new(int type, int id, int flags, struct magicnet_signal_desc *signal_desc, struct magicnet_request_input_data *input_data, struct magicnet_request_response_output_data *output_data, void* private);
 struct magicnet_reqres_response* magicnet_reqres_response_clone(struct magicnet_reqres_response* res);
+void magicnet_reqres_response_free(struct magicnet_reqres_response *response);
 int magicnet_reqres_request_count(struct magicnet_reqres *reqres);
 int magicnet_reqres_response_count(struct magicnet_reqres* reqres);
 int magicnet_reqres_response_pop(struct magicnet_reqres *reqres, struct magicnet_reqres_response **res_out);

@@ -1,436 +1,299 @@
 #include "key.h"
 
 #include <stdio.h>
-#include <openssl/rsa.h>
-#include <openssl/pem.h>
-#include <openssl/ssl.h>
-#include <openssl/rsa.h>
-#include <openssl/evp.h>
-#include <openssl/bio.h>
-#include <openssl/err.h>
-#include <openssl/md5.h>
-#include <stdbool.h>
 #include <stdlib.h>
-#include <memory.h>
-#include <assert.h>
+#include <string.h>
+#include <limits.h>
 #include <pthread.h>
+#include <openssl/ec.h>
+#include <openssl/ecdsa.h>
+#include <openssl/obj_mac.h>
+#include <openssl/crypto.h>
 #include "log.h"
-#include "config.h"
-#include "sha256.h"
 #include "misc.h"
-#include "string.h"
 #include "database.h"
 
-pthread_mutex_t key_lock;
-bool key_lock_initialized = false;
-struct key public_key = {};
-struct key private_key = {};
+/* Static initialization also makes signing safe before explicit initialization. */
+static pthread_mutex_t key_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t key_load_lock = PTHREAD_MUTEX_INITIALIZER;
+struct key public_key = {0};
+struct key private_key = {0};
 
-void MAGICNET_keys_init()
+void MAGICNET_keys_init(void)
 {
-    if (key_lock_initialized)
-    {
-        return;
-    }
-    
-    if (pthread_mutex_init(&key_lock, NULL) != 0)
-    {
-        magicnet_log("Failed to initialize the key lock\n");
-        return;
-    }
-    key_lock_initialized = true;
 }
-struct key *MAGICNET_public_key()
+
+struct key *MAGICNET_public_key(void)
 {
     return &public_key;
 }
 
-struct key *MAGICNET_private_key()
+struct key *MAGICNET_private_key(void)
 {
     return &private_key;
 }
 
-/**
- * Gets a key from string
-*/
-struct key MAGICNET_key_from_string(const char* key)
+struct key MAGICNET_key_from_string(const char *key)
 {
-    struct key k;
-    bzero(&k, sizeof(k));
+    struct key result = {0};
     if (!key)
-    {
-        return k;
-    }
-    
-    strncpy(k.key, key, sizeof(k.key));
-    k.size = strlen(key);
-    return k;
+        return result;
+    size_t size = strnlen(key, sizeof(result.key));
+    if (size == sizeof(result.key))
+        return result;
+    memcpy(result.key, key, size);
+    result.size = size;
+    return result;
 }
 
-const char* MAGICNET_key_to_string(struct key* key, char* key_str_out, size_t size)
+const char *MAGICNET_key_to_string(struct key *key, char *key_str_out, size_t size)
 {
-    int res = 0;        
-    if (size < sizeof(key->key))
-    {
+    if (!key || !key_str_out)
         return NULL;
-    }
-
-    strncpy(key_str_out, key->key, size);
+    size_t length = strnlen(key->key, sizeof(key->key));
+    if (length == sizeof(key->key) || size <= length)
+        return NULL;
+    memcpy(key_str_out, key->key, length + 1);
     return key_str_out;
 }
 
 bool key_loaded(struct key *key)
 {
-    struct key blank_key;
-    bzero(&blank_key, sizeof(blank_key));
-    return memcmp(key, &blank_key, sizeof(struct key)) != 0;
+    struct key blank_key = {0};
+    return key && memcmp(key, &blank_key, sizeof(*key)) != 0;
 }
 
 bool key_cmp(struct key *key, struct key *key2)
 {
-    if (!key || !key2)
-        return false;
-
-    return strncmp(key->key, key2->key, sizeof(key->key)) == 0;
+    return key && key2 && strncmp(key->key, key2->key, sizeof(key->key)) == 0;
 }
 
-/**
- * This function checks that the key is valid
-*/
 bool MAGICNET_key_valid(struct key *key)
 {
-    if (!key)
+    if (!key || key->size < 60 || key->size >= sizeof(key->key))
         return false;
+    return strnlen(key->key, sizeof(key->key)) == key->size &&
+           is_hex(key->key, sizeof(key->key));
+}
 
-    // MINIMIUM size is much higher but ill check later..
-    if (key->size < 60)
-        return false;
-
-    if (key->size > sizeof(key->key))
-        return false;
-
-    if (!is_hex(key->key, sizeof(key->key)))
-        return false;
-
-    return true;
+static bool signature_part_valid(const char *part, size_t capacity)
+{
+    size_t length = strnlen(part, capacity);
+    return length > 0 && length < capacity && is_hex(part, capacity);
 }
 
 int public_verify(struct key *public_key, const char *data, size_t size, struct signature *sig_in)
 {
-    pthread_mutex_lock(&key_lock);
-    int res = 0;
+    int res = -1;
+    EC_KEY *eckey = NULL;
+    EC_POINT *point = NULL;
+    BN_CTX *ctx = NULL;
     ECDSA_SIG *sig = NULL;
-    BIGNUM *pr_sig = NULL;
-    BIGNUM *ps_sig = NULL;
-    EC_KEY *eckey = EC_KEY_new();
-    EC_GROUP *ecgroup = EC_GROUP_new_by_curve_name(NID_X9_62_prime256v1);
-    EC_KEY_set_group(eckey, ecgroup);
-    EC_KEY_set_asn1_flag(eckey, OPENSSL_EC_NAMED_CURVE);
-    BN_CTX *ctx;
+    BIGNUM *r = NULL;
+    BIGNUM *s = NULL;
+
+    /* Packet fields are fixed-width arrays, not necessarily C strings. */
+    if (!MAGICNET_key_valid(public_key) || !sig_in || !data || size > INT_MAX ||
+        !signature_part_valid(sig_in->pr_sig, sizeof(sig_in->pr_sig)) ||
+        !signature_part_valid(sig_in->ps_sig, sizeof(sig_in->ps_sig)))
+        goto out;
+
+    eckey = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
     ctx = BN_CTX_new();
-    EC_POINT *point = EC_POINT_new(ecgroup);
-
-    if (EC_POINT_hex2point(ecgroup, public_key->key, point, ctx) == NULL)
-    {
-        magicnet_log("%s failed to set point for public key\n", __FUNCTION__);
-        res = -1;
+    if (!eckey || !ctx)
         goto out;
-    }
-
-    if (EC_KEY_set_public_key(eckey, point) <= 0)
-    {
-        magicnet_log("%s failed to set public key\n", __FUNCTION__);
-        res = -1;
+    const EC_GROUP *group = EC_KEY_get0_group(eckey);
+    point = EC_POINT_new(group);
+    if (!point || !EC_POINT_hex2point(group, public_key->key, point, ctx) ||
+        EC_POINT_is_on_curve(group, point, ctx) != 1 ||
+        EC_POINT_is_at_infinity(group, point) ||
+        EC_KEY_set_public_key(eckey, point) != 1 ||
+        EC_KEY_check_key(eckey) != 1)
         goto out;
-    }
 
     sig = ECDSA_SIG_new();
-    if (BN_hex2bn(&pr_sig, sig_in->pr_sig) <= 0)
-    {
-        magicnet_log("%s failed to convert hex string back BIGINTEGER\n", __FUNCTION__);
-        res = -1;
+    if (!sig || BN_hex2bn(&r, sig_in->pr_sig) <= 0 ||
+        BN_hex2bn(&s, sig_in->ps_sig) <= 0 || ECDSA_SIG_set0(sig, r, s) != 1)
         goto out;
-    }
-
-    if (BN_hex2bn(&ps_sig, sig_in->ps_sig) <= 0)
-    {
-        magicnet_log("%s failed to convert hex string back BIGINTEGER\n", __FUNCTION__);
-        res = -1;
-        goto out;
-    }
-    if (ECDSA_SIG_set0(sig, pr_sig, ps_sig) <= 0)
-    {
-        magicnet_log("%s failed to restore signature into BIGNUM\n", __FUNCTION__);
-        res = -1;
-        goto out;
-    }
-
-    if (ECDSA_do_verify(data, size, sig, eckey) <= 0)
-    {
-        magicnet_log("%s bad verification with public key err=%s\n", __FUNCTION__, ERR_reason_error_string(ERR_get_error()));
-        res = -1;
-        goto out;
-    }
-
+    /* Ownership transfers only after a successful set0. */
+    r = NULL;
+    s = NULL;
+    if (ECDSA_do_verify((const unsigned char *)data, (int)size, sig, eckey) == 1)
+        res = 0;
 out:
-    if (sig)
-    {
-        ECDSA_SIG_free(sig);
-    }
-    if (ctx)
-    {
-        BN_CTX_free(ctx);
-    }
-
-    if (eckey)
-    {
-        EC_KEY_free(eckey);
-    }
-
-    if (ecgroup)
-    {
-        EC_GROUP_free(ecgroup);
-    }
-
-    if (point)
-    {
-        EC_POINT_free(point);
-    }
-
-    pthread_mutex_unlock(&key_lock);
-
+    BN_free(r);
+    BN_free(s);
+    ECDSA_SIG_free(sig);
+    EC_POINT_free(point);
+    BN_CTX_free(ctx);
+    EC_KEY_free(eckey);
     return res;
 }
 
 int public_verify_key_sig_hash(struct key_signature_hash *key_sig_hash, const char *hash_to_compare)
 {
-    int res = public_verify(&key_sig_hash->key, key_sig_hash->data_hash, sizeof(key_sig_hash->data_hash), &key_sig_hash->signature);
+    if (!key_sig_hash || !hash_to_compare)
+        return -1;
+    int res = public_verify(&key_sig_hash->key, key_sig_hash->data_hash,
+                            sizeof(key_sig_hash->data_hash), &key_sig_hash->signature);
     if (res < 0)
-    {
         return res;
-    }
-
-    // Now we have confirmed that the hash was signed correctly, we need to now ensure that
-    // the hash the key signed is the same as the one we computed.
-    return memcmp(hash_to_compare, &key_sig_hash->data_hash, SHA256_STRING_LENGTH) == 0 ? 0 : -1;
+    return memcmp(hash_to_compare, key_sig_hash->data_hash, SHA256_STRING_LENGTH) == 0 ? 0 : -1;
 }
 
 struct key *key_from_key_sig_hash(struct key_signature_hash *key_sig_hash)
 {
-    return &key_sig_hash->key;
+    return key_sig_hash ? &key_sig_hash->key : NULL;
 }
 
 int private_sign_key_sig_hash(struct key_signature_hash *key_sig_hash, void *hash)
 {
-    bzero(key_sig_hash, sizeof(struct key_signature_hash));
-    strncpy(key_sig_hash->data_hash, hash, sizeof(key_sig_hash->data_hash));
+    if (!key_sig_hash || !hash)
+        return -1;
+    memset(key_sig_hash, 0, sizeof(*key_sig_hash));
+    memcpy(key_sig_hash->data_hash, hash, sizeof(key_sig_hash->data_hash));
     int res = private_sign(key_sig_hash->data_hash, SHA256_STRING_LENGTH, &key_sig_hash->signature);
-    if (res < 0)
+    if (res == 0)
     {
-        return res;
+        pthread_mutex_lock(&key_lock);
+        key_sig_hash->key = public_key;
+        pthread_mutex_unlock(&key_lock);
     }
-
-    key_sig_hash->key = *MAGICNET_public_key();
     return res;
 }
 
 int private_sign(const char *data, size_t size, struct signature *sig_out)
 {
-    pthread_mutex_lock(&key_lock);
-    magicnet_log("%s resign request hash=%s\n", __FUNCTION__, data);
-    int res = 0;
-    ECDSA_SIG *sig = NULL;
-    EC_KEY *eckey = EC_KEY_new();
-    EC_GROUP *ecgroup = EC_GROUP_new_by_curve_name(NID_X9_62_prime256v1);
-    EC_KEY_set_group(eckey, ecgroup);
-    EC_KEY_set_asn1_flag(eckey, OPENSSL_EC_NAMED_CURVE);
-    BN_CTX *ctx;
-    ctx = BN_CTX_new();
-    EC_POINT *point = EC_POINT_new(ecgroup);
+    if (!data || !sig_out || size > INT_MAX)
+        return -1;
+    int res = -1;
+    EC_KEY *eckey = NULL;
     BIGNUM *pnum = NULL;
-    if (BN_hex2bn(&pnum, MAGICNET_private_key()->key) <= 0)
-    {
-        magicnet_log("%s failed to create big number from private key\n", __FUNCTION__);
-        res = -1;
+    ECDSA_SIG *sig = NULL;
+    char *r_hex = NULL;
+    char *s_hex = NULL;
+    memset(sig_out, 0, sizeof(*sig_out));
+    pthread_mutex_lock(&key_lock);
+    if (!private_key.size || private_key.size >= sizeof(private_key.key) ||
+        strnlen(private_key.key, sizeof(private_key.key)) != private_key.size ||
+        !is_hex(private_key.key, sizeof(private_key.key)) || !MAGICNET_key_valid(&public_key))
         goto out;
-    }
-
-    if (EC_POINT_hex2point(ecgroup, MAGICNET_public_key()->key, point, ctx) == NULL)
-    {
-        magicnet_log("%s failed to set point for public key\n", __FUNCTION__);
-        res = -1;
+    eckey = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
+    if (!eckey || BN_hex2bn(&pnum, private_key.key) <= 0 ||
+        EC_KEY_set_private_key(eckey, pnum) != 1)
         goto out;
-    }
-
-    if (EC_KEY_set_public_key(eckey, point) <= 0)
-    {
-        magicnet_log("%s failed to set public key\n", __FUNCTION__);
-        res = -1;
-        goto out;
-    }
-
-    if (EC_KEY_set_private_key(eckey, pnum) <= 0)
-    {
-        magicnet_log("%s failed to set private key\n", __FUNCTION__);
-        res = -1;
-        goto out;
-    }
-
-    sig = ECDSA_do_sign(data, size, eckey);
+    sig = ECDSA_do_sign((const unsigned char *)data, (int)size, eckey);
     if (!sig)
-    {
-        magicnet_log("%s failed to sign data with key\n", __FUNCTION__);
-        res = -1;
         goto out;
-    }
-
-    const BIGNUM *sig_pr = NULL;
-    const BIGNUM *sig_ps = NULL;
-    ECDSA_SIG_get0(sig, &sig_pr, &sig_ps);
-
-    char *pr_sig = BN_bn2hex(sig_pr);
-    char *ps_sig = BN_bn2hex(sig_ps);
-
-    bzero(sig_out, sizeof(struct signature));
-    strncpy(sig_out->pr_sig, pr_sig, sizeof(sig_out->pr_sig));
-    strncpy(sig_out->ps_sig, ps_sig, sizeof(sig_out->ps_sig));
-
-    OPENSSL_free(pr_sig);
-    OPENSSL_free(ps_sig);
-
+    const BIGNUM *r = NULL;
+    const BIGNUM *s = NULL;
+    ECDSA_SIG_get0(sig, &r, &s);
+    r_hex = BN_bn2hex(r);
+    s_hex = BN_bn2hex(s);
+    if (!r_hex || !s_hex || strlen(r_hex) >= sizeof(sig_out->pr_sig) ||
+        strlen(s_hex) >= sizeof(sig_out->ps_sig))
+        goto out;
+    memcpy(sig_out->pr_sig, r_hex, strlen(r_hex) + 1);
+    memcpy(sig_out->ps_sig, s_hex, strlen(s_hex) + 1);
+    res = 0;
 out:
-    if (sig)
-    {
-        ECDSA_SIG_free(sig);
-    }
-    if (ctx)
-    {
-        BN_CTX_free(ctx);
-    }
-
-    if (eckey)
-    {
-        EC_KEY_free(eckey);
-    }
-
-    if (ecgroup)
-    {
-        EC_GROUP_free(ecgroup);
-    }
-
-    if (point)
-    {
-        EC_POINT_free(point);
-    }
-
-    if (pnum)
-    {
-        BN_free(pnum);
-    }
-
-    pthread_mutex_unlock(&key_lock);
-
-    return res;
-}
-
-const char *MAGICNET_private_key_filepath()
-{
-    static char filepath[PATH_MAX];
-    sprintf(filepath, "%s/%s%s", getenv(MAGICNET_DATA_BASE_DIRECTORY_ENV), MAGICNET_DATA_BASE, MAGICNET_PRIVATE_KEY_FILEPATH);
-    return filepath;
-}
-
-const char *MAGICNET_public_key_filepath()
-{
-    static char filepath[PATH_MAX];
-    sprintf(filepath, "%s/%s%s", getenv(MAGICNET_DATA_BASE_DIRECTORY_ENV), MAGICNET_DATA_BASE, MAGICNET_PUBLIC_KEY_FILEPATH);
-    return filepath;
-}
-
-int generate_key()
-{
-    int res = 0;
-    int ret;
-    ECDSA_SIG *sig;
-    EC_KEY *eckey = EC_KEY_new();
-    EC_GROUP *ecgroup = EC_GROUP_new_by_curve_name(NID_X9_62_prime256v1);
-    EC_KEY_set_group(eckey, ecgroup);
-    EC_KEY_set_asn1_flag(eckey, OPENSSL_EC_NAMED_CURVE);
-    BN_CTX *ctx;
-    ctx = BN_CTX_new();
-
-    if (eckey == NULL)
-    {
-        magicnet_log("%S problem creating curve\n", __FUNCTION__);
-    }
-    /* error */
-    if (EC_KEY_generate_key(eckey) == 0)
-    {
-        magicnet_log("%s problem generating key\n", __FUNCTION__);
-    }
-
-    //     if(1 != EC_KEY_set_private_key(key, prv)) handleErrors();
-    // if(1 != EC_KEY_set_public_key(key, pub)) handleErrors();
-
-    const BIGNUM *_private_key = EC_KEY_get0_private_key(eckey);
-    char *priv_key_hex = BN_bn2hex(_private_key);
-    const EC_POINT *pub_key = EC_KEY_get0_public_key(eckey);
-    char *pub_key_hex = EC_POINT_point2hex(ecgroup, pub_key, POINT_CONVERSION_UNCOMPRESSED, ctx);
-    magicnet_log("%s public_key=%s\n", __FUNCTION__, pub_key_hex);
-    magicnet_log("%s private_key=%s\n", __FUNCTION__, priv_key_hex);
-
-    memcpy(public_key.key, pub_key_hex, strlen(pub_key_hex));
-    memcpy(private_key.key, priv_key_hex, strlen(priv_key_hex));
-    public_key.size = strlen(pub_key_hex);
-    private_key.size = strlen(priv_key_hex);
-
-    if (magicnet_database_keys_create(&public_key, &private_key) != 0)
-    {
-        magicnet_log("%s issue saving the generated key\n", __FUNCTION__);
-        res = -1;
-    }
-
-    if (magicnet_database_keys_set_default(&public_key) != 0)
-    {
-        magicnet_log("%s issue setting our key as active\n", __FUNCTION__);
-        res = -1;
-    }
-    OPENSSL_free(priv_key_hex);
-    OPENSSL_free(pub_key_hex);
+    OPENSSL_free(r_hex);
+    OPENSSL_free(s_hex);
+    ECDSA_SIG_free(sig);
+    BN_clear_free(pnum);
     EC_KEY_free(eckey);
-
-
-    magicnet_save_peer_info(&(struct magicnet_peer_information){.key=public_key,.name="Anonymous"});
+    pthread_mutex_unlock(&key_lock);
     return res;
 }
 
+static const char *key_filepath(char *filepath, size_t capacity, const char *filename)
+{
+    const char *base = magicnet_home_directory();
+    if (!base)
+        return NULL;
+    int length = snprintf(filepath, capacity, "%s/%s%s", base, MAGICNET_DATA_BASE, filename);
+    return length >= 0 && (size_t)length < capacity ? filepath : NULL;
+}
 
+const char *MAGICNET_private_key_filepath(void)
+{
+    static _Thread_local char filepath[PATH_MAX];
+    return key_filepath(filepath, sizeof(filepath), MAGICNET_PRIVATE_KEY_FILEPATH);
+}
+
+const char *MAGICNET_public_key_filepath(void)
+{
+    static _Thread_local char filepath[PATH_MAX];
+    return key_filepath(filepath, sizeof(filepath), MAGICNET_PUBLIC_KEY_FILEPATH);
+}
+
+int generate_key(void)
+{
+    int res = -1;
+    EC_KEY *eckey = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
+    BN_CTX *ctx = BN_CTX_new();
+    char *private_hex = NULL;
+    char *public_hex = NULL;
+    struct key generated_public = {0};
+    struct key generated_private = {0};
+    if (!eckey || !ctx || EC_KEY_generate_key(eckey) != 1)
+        goto out;
+    private_hex = BN_bn2hex(EC_KEY_get0_private_key(eckey));
+    public_hex = EC_POINT_point2hex(EC_KEY_get0_group(eckey), EC_KEY_get0_public_key(eckey),
+                                   POINT_CONVERSION_UNCOMPRESSED, ctx);
+    if (!private_hex || !public_hex)
+        goto out;
+    generated_public = MAGICNET_key_from_string(public_hex);
+    generated_private = MAGICNET_key_from_string(private_hex);
+    if (!key_loaded(&generated_public) || !key_loaded(&generated_private) ||
+        magicnet_database_keys_create(&generated_public, &generated_private) != 0 ||
+        magicnet_database_keys_set_default(&generated_public) != 0)
+        goto out;
+    pthread_mutex_lock(&key_lock);
+    public_key = generated_public;
+    private_key = generated_private;
+    pthread_mutex_unlock(&key_lock);
+    magicnet_save_peer_info(&(struct magicnet_peer_information){.key = generated_public, .name = "Anonymous"});
+    res = 0;
+out:
+    if (private_hex)
+        OPENSSL_clear_free(private_hex, strlen(private_hex));
+    OPENSSL_free(public_hex);
+    OPENSSL_cleanse(&generated_private, sizeof(generated_private));
+    BN_CTX_free(ctx);
+    EC_KEY_free(eckey);
+    return res;
+}
 
 bool MAGICNET_nulled_signature(struct signature *signature)
 {
-    struct signature nulled_sig;
-    bzero(&nulled_sig, sizeof(nulled_sig));
-    return memcmp(signature, &nulled_sig, sizeof(nulled_sig)) == 0;
+    struct signature nulled_sig = {0};
+    return signature && memcmp(signature, &nulled_sig, sizeof(nulled_sig)) == 0;
 }
 
-void MAGICNET_load_keypair()
+void MAGICNET_load_keypair(void)
 {
-    // Have we already loaded the keypair?
-    if (key_loaded(&public_key))
+    pthread_mutex_lock(&key_load_lock);
+    pthread_mutex_lock(&key_lock);
+    bool loaded = key_loaded(&public_key);
+    pthread_mutex_unlock(&key_lock);
+    if (!loaded)
     {
-        return;
+        struct key loaded_public = {0};
+        struct key loaded_private = {0};
+        int res = magicnet_database_keys_get_active(&loaded_public, &loaded_private);
+        if (res == MAGICNET_ERROR_NOT_FOUND)
+            res = generate_key();
+        else if (res == 0)
+        {
+            pthread_mutex_lock(&key_lock);
+            public_key = loaded_public;
+            private_key = loaded_private;
+            pthread_mutex_unlock(&key_lock);
+        }
+        OPENSSL_cleanse(&loaded_private, sizeof(loaded_private));
+        if (res < 0)
+            magicnet_log("%s failed to load the keypair\n", __FUNCTION__);
     }
-
-    MAGICNET_keys_init();
-
-    int res = magicnet_database_keys_get_active(&public_key, &private_key);
-    if (res == MAGICNET_ERROR_NOT_FOUND)
-    {
-        generate_key();
-    }
-    else if (res < 0)
-    {
-        magicnet_log("%s something unexpected happend\n", __FUNCTION__);
-        return;
-    }
+    pthread_mutex_unlock(&key_load_lock);
 }

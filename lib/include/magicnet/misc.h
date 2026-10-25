@@ -10,6 +10,7 @@
     (s1 && s2 && strcmp(s1, s2) == 0)
 
 bool file_exists(const char *filename);
+const char *magicnet_home_directory(void);
 size_t filesize(const char* filename);
 
 

@@ -9,7 +9,7 @@
 bool sha256_empty(const char* hash)
 {
     char blank_hash[SHA256_STRING_LENGTH];
-    bzero(&blank_hash, sizeof(blank_hash));
+    memset(&blank_hash, 0, sizeof(blank_hash));
     return memcmp(blank_hash, hash, sizeof(blank_hash)) == 0;
 }
 

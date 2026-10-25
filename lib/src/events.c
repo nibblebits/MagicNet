@@ -60,6 +60,8 @@ void magicnet_event_release(struct magicnet_event *event)
 struct magicnet_event *magicnet_event_new(struct magicnet_event *event)
 {
     struct magicnet_event *new_event = calloc(1, sizeof(struct magicnet_event));
+    if (!new_event)
+        return NULL;
     if (event)
     {
         memcpy(new_event, event, sizeof(struct magicnet_event));
@@ -116,8 +118,11 @@ void magicnet_events_vector_clone_events_and_push(struct vector* events_from, st
     struct magicnet_event* event_to_copy = vector_peek_ptr(events_from);
     while(event_to_copy)
     {
+        if (vector_count(events_to) >= MAGICNET_MAX_QUEUED_EVENTS)
+            break;
         struct magicnet_event* cloned_event = magicnet_copy_event(event_to_copy);
-        vector_push(events_to, &cloned_event);
+        if (cloned_event)
+            vector_push(events_to, &cloned_event);
         event_to_copy = vector_peek_ptr(events_from);
     }
 }
@@ -125,15 +130,24 @@ void magicnet_events_vector_clone_events_and_push(struct vector* events_from, st
 int _magicnet_events_poll(struct magicnet_program *program, bool reconnect_if_neccessary)
 {
     int res = 0;
-    struct magicnet_client* client = magicnet_client_shared_hold(program->client);
+    struct magicnet_shared_mutex_obj *client_shared = program->client;
+    struct magicnet_client* client = magicnet_client_shared_hold(client_shared);
+    struct magicnet_packet *res_packet = NULL;
+    struct magicnet_packet *poll_packet = NULL;
     if (!client)
     {
         res = -1;
         goto out;
     }
 
-    struct magicnet_packet* res_packet = magicnet_packet_new();
-    struct magicnet_packet *poll_packet = magicnet_packet_new();
+    magicnet_client_lock(client);
+    res_packet = magicnet_packet_new();
+    poll_packet = magicnet_packet_new();
+    if (!res_packet || !poll_packet)
+    {
+        res = -1;
+        goto out;
+    }
     magicnet_signed_data(poll_packet)->type = MAGICNET_PACKET_TYPE_EVENTS_POLL;
     magicnet_signed_data(poll_packet)->flags |= MAGICNET_PACKET_FLAG_MUST_BE_SIGNED;
     // We will ask for 10 events for now. replace with definition later..
@@ -163,7 +177,11 @@ int _magicnet_events_poll(struct magicnet_program *program, bool reconnect_if_ne
     magicnet_events_vector_clone_events_and_push(magicnet_signed_data(res_packet)->payload.events_poll_res.events, client->events);
 
 out:
-    magicnet_client_shared_release(program->client);
+    if (client)
+    {
+        magicnet_client_unlock(client);
+        magicnet_client_shared_release(client_shared);
+    }
     magicnet_packet_free(res_packet);
     if (res < 0 && reconnect_if_neccessary)
     {
@@ -178,12 +196,22 @@ out:
 
 int magicnet_events_poll(struct magicnet_program *program)
 {
-    return _magicnet_events_poll(program, true);
+    if (!program)
+        return -1;
+    pthread_mutex_lock(&program->mutex);
+    int res = _magicnet_events_poll(program, true);
+    pthread_mutex_unlock(&program->mutex);
+    return res;
 }
 
 size_t magicnet_client_total_known_events(struct magicnet_client* client)
 {
-    return vector_count(client->events);
+    if (!client)
+        return 0;
+    magicnet_client_lock(client);
+    size_t total = vector_count(client->events);
+    magicnet_client_unlock(client);
+    return total;
 }
 
 bool magicnet_client_has_known_events(struct magicnet_client* client)
@@ -194,6 +222,10 @@ bool magicnet_client_has_known_events(struct magicnet_client* client)
 int magicnet_client_pop_event(struct magicnet_client* client, struct magicnet_event** event)
 {
     int res = 0;
+    if (!client || !event)
+        return -1;
+    *event = NULL;
+    magicnet_client_lock(client);
     if (!magicnet_client_has_known_events(client))
     {
         res =  MAGICNET_ERROR_NOT_FOUND;
@@ -203,35 +235,66 @@ int magicnet_client_pop_event(struct magicnet_client* client, struct magicnet_ev
     struct magicnet_event* client_event = vector_peek_ptr_at(client->events, 0);
     vector_pop_at(client->events, 0);
     *event = magicnet_copy_event(client_event);
+    if (!*event)
+        res = -1;
     // Lets free the event in the vector now.
     magicnet_event_release(client_event);
 out:
+    magicnet_client_unlock(client);
     return res;
 }
 
 int magicnet_client_push_event(struct magicnet_client* client, struct magicnet_event* event)
 {
     int res = 0;
+    if (!client || !event)
+        return -1;
+    magicnet_client_lock(client);
+    if (vector_count(client->events) >= MAGICNET_MAX_QUEUED_EVENTS)
+    {
+        magicnet_client_unlock(client);
+        return -1;
+    }
     // COnsider renaming this copy_event to event_copy... Bad naming..
     struct magicnet_event* cloned_event = magicnet_copy_event(event);
+    if (!cloned_event)
+    {
+        magicnet_client_unlock(client);
+        return -1;
+    }
     vector_push(client->events, &cloned_event);
+    magicnet_client_unlock(client);
     return res;
 }
 
 bool magicnet_has_queued_events(struct magicnet_program *program)
 {
+    if (!program)
+        return false;
+    pthread_mutex_lock(&program->mutex);
     bool res = false;
-    struct magicnet_client* client = magicnet_client_shared_hold(program->client);
+    struct magicnet_shared_mutex_obj *client_shared = program->client;
+    struct magicnet_client* client = magicnet_client_shared_hold(client_shared);
+    if (!client)
+    {
+        pthread_mutex_unlock(&program->mutex);
+        return false;
+    }
     res =  magicnet_client_has_known_events(client);
-    magicnet_client_shared_release(program->client);
+    magicnet_client_shared_release(client_shared);
+    pthread_mutex_unlock(&program->mutex);
     return res;
 }
 
 struct magicnet_event *magicnet_next_event(struct magicnet_program *program)
 {
+    if (!program)
+        return NULL;
+    pthread_mutex_lock(&program->mutex);
     int res = 0;
     struct magicnet_event *event = NULL;
-    struct magicnet_client* client = magicnet_client_shared_hold(program->client);
+    struct magicnet_client *client = NULL;
+    struct magicnet_shared_mutex_obj *client_shared = NULL;
 
     // No queued events? Lets poll and find new ones.
     if (!magicnet_has_queued_events(program))
@@ -243,19 +306,23 @@ struct magicnet_event *magicnet_next_event(struct magicnet_program *program)
         }
     }
 
-    // Lets see if we have events now
-    if (!magicnet_has_queued_events(program))
-    {
-        // Still nothing? Alright lets assume theirs no events, but this isnt a failure.
+    // Polling may reconnect; acquire the current client after it completes.
+    client_shared = program->client;
+    client = magicnet_client_shared_hold(client_shared);
+    if (!client)
         goto out;
+    magicnet_client_lock(client);
+    if (!vector_empty(client->events))
+    {
+        event = vector_peek_ptr_at(client->events, 0);
+        vector_pop_at(client->events, 0);
     }
-
-    // Yeah we got queued events alright lets return one.
-    event = vector_peek_ptr_at(client->events, 0);
-    vector_pop_at(client->events, 0);
+    magicnet_client_unlock(client);
 
 out:
-    magicnet_client_shared_release(program->client);
+    if (client)
+        magicnet_client_shared_release(client_shared);
+    pthread_mutex_unlock(&program->mutex);
     return event;
 }
 

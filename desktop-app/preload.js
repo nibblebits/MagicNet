@@ -2,15 +2,20 @@
 
 const { contextBridge, ipcRenderer, dialog } = require('electron')
 const { MagicNetEventTypeInformation} = require('./magicnetTypes');
+const sendChannels = new Set(['eventShowDialog']);
+const receiveChannels = new Set(['initialize-data', 'magicnet-event-received', 'set-connection-status-label']);
 
 
 contextBridge.exposeInMainWorld(
   'api', {
     send: (channel, data) => {
-      ipcRenderer.send(channel, data);
+      if (sendChannels.has(channel)) ipcRenderer.send(channel, data);
     },
     receive: (channel, func) => {
-      ipcRenderer.on(channel, (event, ...args) => func(...args));
+      if (!receiveChannels.has(channel) || typeof func !== 'function') return;
+      const listener = (event, ...args) => func(...args);
+      ipcRenderer.on(channel, listener);
+      return () => ipcRenderer.removeListener(channel, listener);
     },
 
   }

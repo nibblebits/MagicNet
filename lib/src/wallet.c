@@ -5,8 +5,12 @@
 
 int magicnet_wallet_calculate_balance_for_request(struct magicnet_transactions_request* transactions_request, struct key* key, double* balance_out)
 {
+    if (!transactions_request || !key || !balance_out)
+        return MAGICNET_ERROR_INVALID_PARAMETERS;
     int res = 0;
     struct block_transaction_group *group = block_transaction_group_new();
+    if (!group)
+        return MAGICNET_ERROR_OUT_OF_MEMORY;
     bool done = false;
     double balance = 0;
     while (!done && (res = block_transactions_load(transactions_request, group)) >= 0)
@@ -42,6 +46,11 @@ int magicnet_wallet_calculate_balance_for_request(struct magicnet_transactions_r
         }
         block_transaction_group_free(group);
         group = block_transaction_group_new();
+        if (!group)
+        {
+            res = MAGICNET_ERROR_OUT_OF_MEMORY;
+            goto out;
+        }
     }
 
     // There arent serious problems for this function.
@@ -49,10 +58,9 @@ int magicnet_wallet_calculate_balance_for_request(struct magicnet_transactions_r
     {
         res = 0;
     }
-    block_transaction_group_free(group);
-    group = NULL;
-
 out:
+    if (group)
+        block_transaction_group_free(group);
     *balance_out = balance;
     return res;
 
@@ -91,6 +99,11 @@ struct magicnet_wallet *magicnet_wallet_find(struct key *key)
     int res = 0;
     struct magicnet_wallet *wallet = NULL;
     wallet = calloc(1, sizeof(struct magicnet_wallet));
+    if (!key || !wallet)
+    {
+        free(wallet);
+        return NULL;
+    }
     wallet->key = *key;
     res = magicnet_wallet_calculate_balance(key, &wallet->balance);
     if (res < 0)

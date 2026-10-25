@@ -13,6 +13,30 @@
 #include "key.h"
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
+#include <limits.h>
+
+static _Thread_local unsigned int certificate_read_depth;
+
+static int council_read_size(struct buffer *buffer, size_t *value)
+{
+    long wire_value;
+    int res = buffer_read_long(buffer, &wire_value);
+    if (res < 0 || wire_value < 0 || (uintmax_t)wire_value > SIZE_MAX)
+        return -1;
+    *value = (size_t)wire_value;
+    return res;
+}
+
+static int council_read_time(struct buffer *buffer, time_t *value)
+{
+    long wire_value;
+    int res = buffer_read_long(buffer, &wire_value);
+    if (res < 0 || wire_value < 0 || (uintmax_t)(time_t)wire_value != (uintmax_t)wire_value)
+        return -1;
+    *value = (time_t)wire_value;
+    return res;
+}
 
 static struct magicnet_council *central_council = NULL;
 
@@ -267,23 +291,23 @@ int magicnet_council_stream_read_certificate_vote_signed_data(struct buffer *buf
     if (res < 0)
         return res;
 
-    res = buffer_read_long(buffer_in, &signed_data->total_voters);
+    res = council_read_size(buffer_in, &signed_data->total_voters);
     if (res < 0)
         return res;
 
-    res = buffer_read_long(buffer_in, &signed_data->total_for_vote);
+    res = council_read_size(buffer_in, &signed_data->total_for_vote);
     if (res < 0)
         return res;
 
-    res = buffer_read_long(buffer_in, &signed_data->total_against_vote);
+    res = council_read_size(buffer_in, &signed_data->total_against_vote);
     if (res < 0)
         return res;
 
-    res = buffer_read_long(buffer_in, &signed_data->certificate_expires_at);
+    res = council_read_time(buffer_in, &signed_data->certificate_expires_at);
     if (res < 0)
         return res;
 
-    res = buffer_read_long(buffer_in, &signed_data->certificate_valid_from);
+    res = council_read_time(buffer_in, &signed_data->certificate_valid_from);
     if (res < 0)
         return res;
 
@@ -314,6 +338,9 @@ int magicnet_council_stream_read_certificate_vote(struct buffer *buffer_in, stru
     if (res < 0)
         return res;
 
+    vote->voter_certificate = magicnet_council_certificate_create();
+    if (!vote->voter_certificate)
+        return -1;
     res = magicnet_council_stream_read_certificate(buffer_in, vote->voter_certificate);
     if (res < 0)
         return res;
@@ -330,11 +357,13 @@ int magicnet_council_stream_read_certificate_transfer(struct buffer *buffer_in, 
     res = buffer_read_int(buffer_in, &has_certificate);
     if (res < 0)
         return res;
+    if (has_certificate != 0 && has_certificate != 1)
+        return -1;
 
     // If we have certificate, read it
     if (has_certificate)
     {
-        transfer->certificate = (struct magicnet_council_certificate *)malloc(sizeof(struct magicnet_council_certificate));
+        transfer->certificate = magicnet_council_certificate_create();
         if (!transfer->certificate)
             return -1; // Allocation failed
 
@@ -353,12 +382,23 @@ int magicnet_council_stream_read_certificate_transfer(struct buffer *buffer_in, 
         return res;
 
     // Read the total number of voters
-    res = buffer_read_long(buffer_in, &transfer->total_voters);
+    res = council_read_size(buffer_in, &transfer->total_voters);
     if (res < 0)
         return res;
 
-    // Allocate memory for voters
-    transfer->voters = (struct council_certificate_transfer_vote *)malloc(transfer->total_voters * sizeof(struct council_certificate_transfer_vote));
+    // Bound decoder allocation independently of untrusted counts, using the
+    // existing request input memory budget. This does not validate voting rules.
+    if (transfer->total_voters > MAGICNET_magicnet_request_input_data_MAXIMUM_SIZE / sizeof(struct council_certificate_transfer_vote))
+    {
+        transfer->total_voters = 0;
+        return -1;
+    }
+    if (transfer->total_voters == 0)
+    {
+        transfer->voters = NULL;
+        return res;
+    }
+    transfer->voters = calloc(transfer->total_voters, sizeof(struct council_certificate_transfer_vote));
     if (!transfer->voters)
         return -1; // Allocation failed
 
@@ -393,12 +433,12 @@ int magicnet_council_stream_read_certificate_signed_data(struct buffer *buffer_i
         return res;
 
     // Read the expiration timestamp
-    res = buffer_read_long(buffer_in, &signed_data->expires_at);
+    res = council_read_time(buffer_in, &signed_data->expires_at);
     if (res < 0)
         return res;
 
     // Read the valid from timestamp
-    res = buffer_read_long(buffer_in, &signed_data->valid_from);
+    res = council_read_time(buffer_in, &signed_data->valid_from);
     if (res < 0)
         return res;
 
@@ -413,29 +453,32 @@ int magicnet_council_stream_read_certificate_signed_data(struct buffer *buffer_i
 int magicnet_council_stream_read_certificate(struct buffer *buffer_in, struct magicnet_council_certificate *certificate)
 {
     int res = 0;
+    if (!certificate || certificate_read_depth >= 64)
+        return -1;
+    certificate_read_depth++;
 
     // Read the hash of the council certificate
     res = buffer_read_bytes(buffer_in, certificate->hash, sizeof(certificate->hash));
     if (res < 0)
-        return res;
+        goto out;
 
     // Read the owner key
     res = buffer_read_bytes(buffer_in, &certificate->owner_key, sizeof(certificate->owner_key));
     if (res < 0)
-        return res;
+        goto out;
 
     // Read the signature
     res = buffer_read_bytes(buffer_in, &certificate->signature, sizeof(certificate->signature));
     if (res < 0)
-        return res;
+        goto out;
 
     // Read the certificate signed data
     res = magicnet_council_stream_read_certificate_signed_data(buffer_in, &certificate->signed_data);
     if (res < 0)
-        return res;
+        goto out;
 
 out:
-
+    certificate_read_depth--;
     return res;
 }
 
@@ -445,7 +488,13 @@ int magicnet_council_stream_alloc_and_read_certificate(struct buffer *buffer_in,
     if (!*certificate)
         return -1; // Allocation failed
     
-    return magicnet_council_stream_read_certificate(buffer_in, *certificate);
+    int res = magicnet_council_stream_read_certificate(buffer_in, *certificate);
+    if (res < 0)
+    {
+        magicnet_council_certificate_free(*certificate);
+        *certificate = NULL;
+    }
+    return res;
 }
 
 int magicnet_council_load(const char *council_id_hash, struct magicnet_council **council_out)
@@ -864,6 +913,7 @@ void magincet_council_certificate_vote_free_data(struct council_certificate_tran
         return;
     }
     magicnet_council_certificate_free(certificate_vote->voter_certificate);
+    certificate_vote->voter_certificate = NULL;
 }
 
 void magicnet_council_certificate_transfer_free_data(struct council_certificate_transfer *certificate_transfer)
@@ -880,6 +930,13 @@ void magicnet_council_certificate_transfer_free_data(struct council_certificate_
             magincet_council_certificate_vote_free_data(&certificate_transfer->voters[i]);
         }
         free(certificate_transfer->voters);
+        certificate_transfer->voters = NULL;
+    }
+    certificate_transfer->total_voters = 0;
+    if (certificate_transfer->certificate)
+    {
+        magicnet_council_certificate_free(certificate_transfer->certificate);
+        certificate_transfer->certificate = NULL;
     }
 }
 void magicnet_council_certificate_free_data(struct magicnet_council_certificate *certificate)
@@ -888,6 +945,8 @@ void magicnet_council_certificate_free_data(struct magicnet_council_certificate 
 }
 void magicnet_council_certificate_free(struct magicnet_council_certificate *certificate)
 {
+    if (!certificate)
+        return;
     magicnet_council_certificate_free_data(certificate);
     free(certificate);
 }
@@ -1376,23 +1435,35 @@ out:
     return res;
 }
 
-void magicnet_council_certificate_transfer_votes_clone(struct magicnet_council_certificate *certificate_in, struct magicnet_council_certificate *certificate_out)
+int magicnet_council_certificate_transfer_votes_clone(struct magicnet_council_certificate *certificate_in, struct magicnet_council_certificate *certificate_out)
 {
     certificate_out->signed_data.transfer.total_voters = certificate_in->signed_data.transfer.total_voters;
+    if (certificate_out->signed_data.transfer.total_voters == 0)
+        return 0;
     certificate_out->signed_data.transfer.voters = calloc(certificate_out->signed_data.transfer.total_voters, sizeof(struct council_certificate_transfer_vote));
+    if (!certificate_out->signed_data.transfer.voters)
+    {
+        certificate_out->signed_data.transfer.total_voters = 0;
+        return -1;
+    }
     for (size_t i = 0; i < certificate_out->signed_data.transfer.total_voters; i++)
     {
         certificate_out->signed_data.transfer.voters[i] = certificate_in->signed_data.transfer.voters[i];
         certificate_out->signed_data.transfer.voters[i].voter_certificate = magicnet_council_certificate_clone(certificate_in->signed_data.transfer.voters[i].voter_certificate);
+        if (!certificate_out->signed_data.transfer.voters[i].voter_certificate)
+            return -1;
     }
+    return 0;
 }
-void magicnet_council_certificate_clone_signed_data(struct magicnet_council_certificate *certificate_in, struct magicnet_council_certificate *certificate_out)
+int magicnet_council_certificate_clone_signed_data(struct magicnet_council_certificate *certificate_in, struct magicnet_council_certificate *certificate_out)
 {
     if (certificate_in->signed_data.transfer.certificate)
     {
         certificate_out->signed_data.transfer.certificate = magicnet_council_certificate_clone(certificate_in->signed_data.transfer.certificate);
+        if (!certificate_out->signed_data.transfer.certificate)
+            return -1;
     }
-    magicnet_council_certificate_transfer_votes_clone(certificate_in, certificate_out);
+    return magicnet_council_certificate_transfer_votes_clone(certificate_in, certificate_out);
 }
 
 struct magicnet_council_certificate* magicnet_council_certificate_create()
@@ -1402,6 +1473,8 @@ struct magicnet_council_certificate* magicnet_council_certificate_create()
 
 struct magicnet_council_certificate *magicnet_council_certificate_clone(struct magicnet_council_certificate *certificate)
 {
+    if (!certificate)
+        return NULL;
     struct magicnet_council_certificate *certificate_out = magicnet_council_certificate_create();
 
     if (!certificate_out)
@@ -1410,7 +1483,14 @@ struct magicnet_council_certificate *magicnet_council_certificate_clone(struct m
     }
 
     memcpy(certificate_out, certificate, sizeof(struct magicnet_council_certificate));
-    magicnet_council_certificate_clone_signed_data(certificate, certificate_out);
+    certificate_out->signed_data.transfer.certificate = NULL;
+    certificate_out->signed_data.transfer.voters = NULL;
+    certificate_out->signed_data.transfer.total_voters = 0;
+    if (magicnet_council_certificate_clone_signed_data(certificate, certificate_out) < 0)
+    {
+        magicnet_council_certificate_free(certificate_out);
+        return NULL;
+    }
 
     // Verify the integrety of what we have copied
     int res = magicnet_council_certificate_verify_signature(certificate_out);
@@ -1523,6 +1603,7 @@ out:
 int magicnet_council_certificate_self_transfer(struct magicnet_council_certificate *certificate, struct magicnet_council_certificate **new_certificate_out, struct key *new_owner, time_t valid_from, time_t valid_to)
 {
     int res = 0;
+    struct magicnet_council_certificate *new_certificate = NULL;
     if (!(certificate->signed_data.flags & MAGICNET_COUNCIL_CERTIFICATE_FLAG_TRANSFERABLE_WITHOUT_VOTE))
     {
         magicnet_log("%s this certificate is not transferable without a vote\n", __FUNCTION__);
@@ -1531,7 +1612,7 @@ int magicnet_council_certificate_self_transfer(struct magicnet_council_certifica
     }
 
     // Clone the original certificate since most properties will remain present.
-    struct magicnet_council_certificate *new_certificate = magicnet_council_certificate_clone(certificate);
+    new_certificate = magicnet_council_certificate_clone(certificate);
     if (!new_certificate)
     {
         res = -1;

@@ -21,48 +21,68 @@ struct magicnet_client *magicnet_chain_downloader_wait_for_client_with_block(str
 
 static struct magicnet_active_chain_downloads downloads;
 static struct magicnet_chain_downloader *default_downloader = NULL;
+// Keep a downloader claimed by shutdown alive until its join has completed.
+static pthread_mutex_t downloader_finish_lock = PTHREAD_MUTEX_INITIALIZER;
 bool downloaders_shut_down = false;
 
-void magicnet_chain_downloader_finish(struct magicnet_chain_downloader *downloader)
+static void magicnet_chain_downloader_finish_serialized(struct magicnet_chain_downloader *downloader)
 {
-    pthread_t thread_id = -1;
+    pthread_t thread_id;
     pthread_mutex_lock(&downloads.lock);
+    if (!vector_exists(downloads.chain_downloads, &downloader))
+    {
+        // Another shutdown caller has already claimed this instance.
+        pthread_mutex_unlock(&downloads.lock);
+        return;
+    }
+    // Remove it before dropping the lock, so only one caller can join/free it.
+    magicnet_downloads_remove(downloader);
+    if (downloader == default_downloader)
+        default_downloader = NULL;
     downloader->finished = true;
     thread_id = downloader->thread_id;
     pthread_mutex_unlock(&downloads.lock);
 
-    pthread_join(thread_id, NULL);
-
-    pthread_mutex_lock(&downloads.lock);
-    magicnet_downloads_remove(downloader);
-    if (downloader == default_downloader)
+    if (pthread_join(thread_id, NULL) != 0)
     {
-        default_downloader = NULL;
+        magicnet_error("%s failed to join downloader; its memory is still in use\n", __FUNCTION__);
+        return;
     }
     magicnet_chain_downloader_free_general_data(downloader);
     free(downloader);
-    pthread_mutex_unlock(&downloads.lock);
+}
+
+void magicnet_chain_downloader_finish(struct magicnet_chain_downloader *downloader)
+{
+    pthread_mutex_lock(&downloader_finish_lock);
+    magicnet_chain_downloader_finish_serialized(downloader);
+    pthread_mutex_unlock(&downloader_finish_lock);
 }
 
 int magicnet_chain_downloader_shutdown_last()
 {
-    pthread_t thread_id;
     struct magicnet_chain_downloader *downloader = NULL;
+    pthread_mutex_lock(&downloader_finish_lock);
     pthread_mutex_lock(&downloads.lock);
     downloader = vector_back_ptr_or_null(downloads.chain_downloads);
     if (!downloader)
     {
         pthread_mutex_unlock(&downloads.lock);
+        pthread_mutex_unlock(&downloader_finish_lock);
         return -1;
     }
     pthread_mutex_unlock(&downloads.lock);
 
-    magicnet_chain_downloader_finish(downloader);
+    magicnet_chain_downloader_finish_serialized(downloader);
+    pthread_mutex_unlock(&downloader_finish_lock);
 
     return 0;
 }
 void magicnet_chain_downloaders_shutdown()
 {
+    pthread_mutex_lock(&downloads.lock);
+    downloaders_shut_down = true;
+    pthread_mutex_unlock(&downloads.lock);
     magicnet_important("%s terminating downloaders please wait..\n", __FUNCTION__);
 
     size_t count = 0;
@@ -78,9 +98,12 @@ void magicnet_chain_downloaders_shutdown()
 
 void magicnet_chain_downloaders_cleanup()
 {
+    magicnet_chain_downloaders_shutdown();
+    pthread_mutex_lock(&downloader_finish_lock);
     magicnet_important("%s cleaning up downloaders memory\n", __FUNCTION__);
     pthread_mutex_destroy(&downloads.lock);
     vector_free(downloads.chain_downloads);
+    pthread_mutex_unlock(&downloader_finish_lock);
 }
 bool magicnet_default_downloader_is_hash_queued_no_locks(const char *hash)
 {
@@ -149,6 +172,7 @@ void magicnet_chain_downloader_remove_hash(struct magicnet_chain_downloader *dow
             free(hash);
             break;
         }
+        hash = vector_peek_ptr(downloader->hashes_to_download);
     }
 }
 
@@ -187,10 +211,12 @@ void magicnet_chain_downloader_blocks_catchup(struct magicnet_server *server)
 int magicnet_chain_downloaders_setup_and_poll(struct magicnet_server *server)
 {
     int res = 0;
-    bzero(&downloads, sizeof(downloads));
+    downloaders_shut_down = false;
+    memset(&downloads, 0, sizeof(downloads));
     if (pthread_mutex_init(&downloads.lock, NULL) != 0)
     {
         magicnet_log("%s Failed to initialize the downloder lock\n", __FUNCTION__);
+        res = -1;
         goto out;
     }
 
@@ -207,7 +233,13 @@ int magicnet_chain_downloaders_setup_and_poll(struct magicnet_server *server)
 
     magicnet_chain_downloader_blocks_catchup(server);
 
-    magicnet_chain_downloader_start(default_downloader);
+    res = magicnet_chain_downloader_start(default_downloader);
+    if (res < 0)
+    {
+        magicnet_chain_downloader_free_general_data(default_downloader);
+        free(default_downloader);
+        default_downloader = NULL;
+    }
 out:
     return res;
 }
@@ -233,16 +265,15 @@ bool magicnet_chain_downloader_accepted_packet(struct magicnet_packet *packet)
 
 struct magicnet_chain_downloader *magicnet_chain_downloader_download(struct magicnet_server *server)
 {
-    int res = 0;
     struct magicnet_chain_downloader *downloader = calloc(1, sizeof(struct magicnet_chain_downloader));
+    if (!downloader)
+        return NULL;
     downloader->server = server;
     downloader->hashes_to_download = vector_create(sizeof(const char *));
-out:
-    if (res < 0)
+    if (!downloader->hashes_to_download)
     {
-        magicnet_chain_downloader_free_general_data(downloader);
         free(downloader);
-        downloader = NULL;
+        return NULL;
     }
     return downloader;
 }
@@ -296,6 +327,8 @@ void magicnet_chain_downloader_hash_add(struct magicnet_chain_downloader *downlo
     }
 
     struct magicnet_chain_downloader_hash_to_download *hash_to_download = calloc(1, sizeof(struct magicnet_chain_downloader_hash_to_download));
+    if (!hash_to_download)
+        return;
     strncpy(hash_to_download->hash, hash, sizeof(hash_to_download->hash));
     vector_push(downloader->hashes_to_download, &hash_to_download);
 }
@@ -303,7 +336,7 @@ void magicnet_chain_downloader_hash_add(struct magicnet_chain_downloader *downlo
 int magicnet_chain_downloader_queue_for_block_download(const char *block_hash)
 {
     pthread_mutex_lock(&downloads.lock);
-    if (!default_downloader)
+    if (downloaders_shut_down || !default_downloader)
     {
         pthread_mutex_unlock(&downloads.lock);
         return -1;
@@ -328,7 +361,10 @@ int magicnet_chain_downloader_thread_ask_for_blocks(struct magicnet_chain_downlo
     MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) *new_sclient = NULL;
     struct magicnet_client *new_client = NULL;
     struct magicnet_packet *super_download_response  = NULL;
+    struct magicnet_packet *super_download_packet = NULL;
     struct magicnet_packet *req_packet = magicnet_packet_new();
+    if (!req_packet)
+        return -1;
     pthread_mutex_lock(&downloads.lock);
     vector_set_peek_pointer(downloader->hashes_to_download, 0);
 
@@ -394,7 +430,9 @@ int magicnet_chain_downloader_thread_ask_for_blocks(struct magicnet_chain_downlo
     magicnet_log("%s connected to key\n", __FUNCTION__);
 
     // We have a client now, lets download as many blocks as we can
-    struct magicnet_packet *super_download_packet = magicnet_packet_new();
+    super_download_packet = magicnet_packet_new();
+    if (!super_download_packet)
+        goto out;
     magicnet_signed_data(super_download_packet)->type = MAGICNET_PACKET_TYPE_BLOCK_SUPER_DOWNLOAD_REQUEST;
     magicnet_signed_data(super_download_packet)->flags |= MAGICNET_PACKET_FLAG_MUST_BE_SIGNED;
     strncpy(magicnet_signed_data(super_download_packet)->payload.block_super_download.begin_hash, hash_to_find.hash, sizeof(magicnet_signed_data(super_download_packet)->payload.block_super_download.begin_hash));
@@ -416,6 +454,8 @@ int magicnet_chain_downloader_thread_ask_for_blocks(struct magicnet_chain_downlo
     for (int i = 0; i < MAGICNET_MAX_BLOCK_SUPER_DOWNLOAD_REQUEST_BLOCK_COUNT; i++)
     {
         super_download_response = magicnet_packet_new();
+        if (!super_download_response)
+            goto out;
 
         // Read the response packet from the client
         // We want to ignore the transaction validation because we are downloading the chain from top to bottom
@@ -440,7 +480,7 @@ int magicnet_chain_downloader_thread_ask_for_blocks(struct magicnet_chain_downlo
             goto out;
         }
 
-        struct block *block = vector_back_ptr(magicnet_signed_data(super_download_response)->payload.block_send.blocks);
+        struct block *block = vector_back_ptr_or_null(magicnet_signed_data(super_download_response)->payload.block_send.blocks);
         if (block)
         {
             if (strncmp(block->hash, current_hash, sizeof(block->hash)))
@@ -476,7 +516,9 @@ int magicnet_chain_downloader_thread_ask_for_blocks(struct magicnet_chain_downlo
     {
        // Add the previous hash back to the download queue so we can download the next block later
        magicnet_log("%s still more to go adding prev hash %s to download queue", __FUNCTION__, last_prev_hash);
+       pthread_mutex_lock(&downloads.lock);
        magicnet_chain_downloader_hash_add(downloader, last_prev_hash);
+       pthread_mutex_unlock(&downloads.lock);
     }
 
 out:
@@ -500,6 +542,7 @@ out:
         magicnet_packet_free(super_download_response);
     }
     magicnet_packet_free(req_packet);
+    magicnet_packet_free(super_download_packet);
     return 0;
 }
 
@@ -511,7 +554,7 @@ struct magicnet_chain_downloader *magicnet_chain_downloader_get_with_thread_id_n
     struct magicnet_chain_downloader *downloader = vector_peek_ptr(downloads.chain_downloads);
     while (downloader)
     {
-        if (downloader->thread_id == thread_id)
+        if (pthread_equal(downloader->thread_id, thread_id))
         {
             return downloader;
         }
@@ -525,15 +568,22 @@ void *magicnet_chain_downloader_thread_loop(void *_downloader)
 {
     struct magicnet_chain_downloader *downloader = _downloader;
 
+#ifndef _WIN32
     sigset_t set;
     sigemptyset(&set);
     sigaddset(&set, SIGINT);
     pthread_sigmask(SIG_BLOCK, &set, NULL);
+#endif
 
     bool running = true;
     bool do_sleep = false;
     while (running)
     {
+        pthread_mutex_lock(&downloads.lock);
+        bool finished = downloader->finished;
+        pthread_mutex_unlock(&downloads.lock);
+        if (finished)
+            break;
         do_sleep = false;
         magicnet_chain_downloader_thread_ask_for_blocks(downloader);
         pthread_mutex_lock(&downloads.lock);
@@ -563,16 +613,20 @@ int magicnet_chain_downloader_start(struct magicnet_chain_downloader *downloader
     int res = 0;
 
     pthread_mutex_lock(&downloads.lock);
-    magicnet_downloads_add(downloader);
-    pthread_mutex_unlock(&downloads.lock);
-
+    if (downloaders_shut_down)
+    {
+        res = -1;
+        goto out;
+    }
     if (pthread_create(&downloader->thread_id, NULL, &magicnet_chain_downloader_thread_loop, downloader))
     {
         magicnet_log("%s failed to start the peer download thread\n", __FUNCTION__);
         res = -1;
         goto out;
     }
+    magicnet_downloads_add(downloader);
 
 out:
+    pthread_mutex_unlock(&downloads.lock);
     return res;
 }

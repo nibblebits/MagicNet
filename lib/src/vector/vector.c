@@ -1,10 +1,12 @@
 
 #include "vector.h"
 #include <memory.h>
+#include <string.h>
 #include <stdlib.h>
 #include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <limits.h>
 
 static bool vector_in_bounds_for_at(struct vector *vector, int index)
 {
@@ -23,8 +25,17 @@ static void vector_assert_bounds_for_pop(struct vector *vector, int index)
 
 struct vector *vector_create_no_saves(size_t esize)
 {
+    if (!esize || esize > SIZE_MAX / VECTOR_ELEMENT_INCREMENT)
+        return NULL;
     struct vector *vector = calloc(sizeof(struct vector), 1);
+    if (!vector)
+        return NULL;
     vector->data = malloc(esize * VECTOR_ELEMENT_INCREMENT);
+    if (!vector->data)
+    {
+        free(vector);
+        return NULL;
+    }
     vector->mindex = VECTOR_ELEMENT_INCREMENT;
     vector->rindex = 0;
     vector->pindex = 0;
@@ -45,26 +56,50 @@ size_t vector_element_size(struct vector *vector)
 
 struct vector *vector_clone(struct vector *vector)
 {
-    void *new_data_address = calloc(vector->esize, vector->count + VECTOR_ELEMENT_INCREMENT);
-    memcpy(new_data_address, vector->data, vector_total_size(vector));
+    if (!vector || vector->mindex <= 0 || !vector->esize ||
+        vector->esize > SIZE_MAX / (size_t)vector->mindex)
+        return NULL;
+    void *new_data_address = calloc(vector->esize, vector->mindex);
+    if (!new_data_address)
+        return NULL;
     struct vector *new_vec = calloc(sizeof(struct vector), 1);
+    if (!new_vec)
+    {
+        free(new_data_address);
+        return NULL;
+    }
+    memcpy(new_data_address, vector->data, vector_total_size(vector));
     memcpy(new_vec, vector, sizeof(struct vector));
     new_vec->data = new_data_address;
-
-    // Saves are not cloned with vector_clone yet.
-    // assert(vector->saves == NULL);
+    // Saved cursors belong to the original vector and must not be shared.
+    new_vec->saves = vector->saves ? vector_create_no_saves(sizeof(struct vector)) : NULL;
+    if (vector->saves && !new_vec->saves)
+    {
+        free(new_data_address);
+        free(new_vec);
+        return NULL;
+    }
     return new_vec;
 }
 
 struct vector *vector_create(size_t esize)
 {
     struct vector *vec = vector_create_no_saves(esize);
+    if (!vec)
+        return NULL;
     vec->saves = vector_create_no_saves(sizeof(struct vector));
+    if (!vec->saves)
+    {
+        vector_free(vec);
+        return NULL;
+    }
     return vec;
 }
 
 void vector_free(struct vector *vector)
 {
+    if (!vector)
+        return;
     free(vector->data);
     if (vector->saves)
     {
@@ -80,14 +115,24 @@ int vector_current_index(struct vector *vector)
 
 void vector_resize_for_index(struct vector *vector, int start_index, int total_elements)
 {
+    // This legacy void API cannot report allocation failure. Stop before a
+    // failed/overflowed allocation could turn the next write into corruption.
+    if (start_index < 0 || total_elements < 0 ||
+        start_index > INT_MAX - total_elements - VECTOR_ELEMENT_INCREMENT)
+        abort();
     if (start_index + total_elements < vector->mindex)
     {
         // Nothing to resize
         return;
     }
 
-    vector->data = realloc(vector->data, ((start_index + total_elements + VECTOR_ELEMENT_INCREMENT) * vector->esize));
-    assert(vector->data);
+    size_t capacity = start_index + total_elements + VECTOR_ELEMENT_INCREMENT;
+    if (vector->esize > SIZE_MAX / capacity)
+        abort();
+    void *data = realloc(vector->data, capacity * vector->esize);
+    if (!data)
+        abort();
+    vector->data = data;
     vector->mindex = start_index + total_elements + VECTOR_ELEMENT_INCREMENT;
 }
 
@@ -198,7 +243,7 @@ void *vector_peek_ptr(struct vector *vector)
 
 void *vector_peek_ptr_at(struct vector *vector, int index)
 {
-    if (index < 0 || index > vector->count)
+    if (index < 0 || index >= vector->count)
     {
         return NULL;
     }
@@ -235,8 +280,13 @@ void vector_save(struct vector *vector)
 
 void vector_restore(struct vector *vector)
 {
+    if (!vector->saves || vector_empty(vector->saves))
+        return;
     struct vector save_vec = *((struct vector *)(vector_back(vector->saves)));
     save_vec.saves = vector->saves;
+    // A push since vector_save may have reallocated the backing storage.
+    save_vec.data = vector->data;
+    save_vec.mindex = vector->mindex;
     *vector = save_vec;
     vector_pop(vector->saves);
 }
@@ -253,10 +303,31 @@ void vector_pop_last_peek(struct vector *vector)
     vector->pindex--;
 }
 
+static void *vector_snapshot_alias(struct vector *vector, void *source, size_t bytes)
+{
+    if (!bytes || (uintptr_t)source < (uintptr_t)vector->data ||
+        (uintptr_t)source - (uintptr_t)vector->data >= (size_t)vector->mindex * vector->esize)
+        return NULL;
+    size_t offset = (uintptr_t)source - (uintptr_t)vector->data;
+    size_t used = (size_t)vector->count * vector->esize;
+    if (offset > used || bytes > used - offset)
+        abort();
+    void *copy = malloc(bytes);
+    if (!copy)
+        abort();
+    memcpy(copy, source, bytes);
+    return copy;
+}
+
 void vector_push(struct vector *vector, void *elem)
 {
+    void *copy = vector_snapshot_alias(vector, elem, vector->esize);
+    if (copy)
+        elem = copy;
+    vector_resize_for(vector, 1);
     void *ptr = vector_at(vector, vector->rindex);
     memcpy(ptr, elem, vector->esize);
+    free(copy);
 
     vector->rindex++;
     vector->count++;
@@ -269,14 +340,19 @@ void vector_push(struct vector *vector, void *elem)
 
 int vector_fread(struct vector *vector, int amount, FILE *fp)
 {
-    size_t read_amount = fread(vector->data, 1, 1, fp);
-    while (read_amount)
+    if (!vector || !fp || amount < 0)
+        return -1;
+    void *element = malloc(vector->esize);
+    if (!element)
+        return -1;
+    for (int i = 0; i < amount; i++)
     {
-        vector_push(vector, &read_amount);
-        read_amount = fread(vector->data, 1, 1, fp);
+        if (fread(element, vector->esize, 1, fp) != 1)
+            break;
+        vector_push(vector, element);
     }
-
-    return 0;
+    free(element);
+    return ferror(fp) ? -1 : 0;
 }
 
 const char *vector_string(struct vector *vec)
@@ -301,15 +377,19 @@ int vector_elements_until_end(struct vector *vector, int index)
 
 void vector_shift_right_in_bounds_no_increment(struct vector *vector, int index, int amount)
 {
-    vector_resize_for_index(vector, index, amount);
+    if (index < 0 || index > vector->count || amount < 0)
+        return;
+    vector_resize_for_index(vector, vector->count, amount);
     int eindex = (index + amount);
     size_t bytes_to_move = vector_elements_until_end(vector, index) * vector->esize;
-    memcpy(vector_at(vector, eindex), vector_at(vector, index), bytes_to_move);
+    memmove(vector_at(vector, eindex), vector_at(vector, index), bytes_to_move);
     memset(vector_at(vector, index), 0x00, amount * vector->esize);
 }
 
 void vector_shift_right_in_bounds(struct vector *vector, int index, int amount)
 {
+    if (index < 0 || index > vector->count || amount < 0)
+        return;
     vector_shift_right_in_bounds_no_increment(vector, index, amount);
     vector->rindex += amount;
     vector->count += amount;
@@ -321,6 +401,7 @@ void vector_stretch(struct vector *vector, int index)
         return;
 
     vector_resize_for_index(vector, index, 0);
+    memset(vector_at(vector, vector->count), 0, (size_t)(index - vector->count) * vector->esize);
     vector->count = index;
     vector->rindex = index;
 }
@@ -360,6 +441,7 @@ int vector_pop_ptr_value(struct vector *vector, void *val)
     }
 
     vector_set_peek_pointer(vector, old_pp);
+    return index;
 }
 
 int vector_pop_at_data_address(struct vector *vector, void *address)
@@ -371,6 +453,8 @@ int vector_pop_at_data_address(struct vector *vector, void *address)
 
 void vector_shift_right(struct vector *vector, int index, int amount)
 {
+    if (index < 0 || amount < 0 || index > INT_MAX - amount)
+        return;
     if (index < vector->rindex)
     {
         vector_shift_right_in_bounds(vector, index, amount);
@@ -380,16 +464,17 @@ void vector_shift_right(struct vector *vector, int index, int amount)
     // We don't need to shift anything because we are out of bounds
     // lets stretch the vector up to index+amount
     vector_stretch(vector, index + amount);
-    vector_shift_right_in_bounds_no_increment(vector, index, amount);
 }
 
 void vector_pop_at(struct vector *vector, int index)
 {
+    if (!vector_in_bounds_for_at(vector, index))
+        return;
     void *dst_pos = vector_at(vector, index);
     void *next_element_pos = dst_pos + vector->esize;
     void *end_pos = vector_data_end(vector);
     size_t total = (size_t)end_pos - (size_t)next_element_pos;
-    memcpy(dst_pos, next_element_pos, total);
+    memmove(dst_pos, next_element_pos, total);
     vector->count -= 1;
     vector->rindex -= 1;
 }
@@ -404,18 +489,33 @@ void vector_peek_pop(struct vector *vector)
 
 void vector_push_multiple_at(struct vector *vector, int dst_index, void *ptr, int total)
 {
+    if (dst_index < 0 || total < 0 || dst_index > INT_MAX - total || (total && !ptr))
+        return;
+    if ((size_t)total > SIZE_MAX / vector->esize)
+        abort();
+    size_t total_bytes = total * vector->esize;
+    void *copy = vector_snapshot_alias(vector, ptr, total_bytes);
+    if (copy)
+        ptr = copy;
     vector_shift_right(vector, dst_index, total);
     void *dst_ptr = vector_at(vector, dst_index);
-    size_t total_bytes = total * vector->esize;
-    memcpy(dst_ptr, ptr, total_bytes);
+    if (total_bytes)
+        memcpy(dst_ptr, ptr, total_bytes);
+    free(copy);
 }
 
 void vector_push_at(struct vector *vector, int index, void *ptr)
 {
+    if (index < 0 || index == INT_MAX || !ptr)
+        return;
+    void *copy = vector_snapshot_alias(vector, ptr, vector->esize);
+    if (copy)
+        ptr = copy;
     vector_shift_right(vector, index, 1);
 
     void *data_ptr = vector_at(vector, index);
     memcpy(data_ptr, ptr, vector->esize);
+    free(copy);
 }
 
 int vector_insert(struct vector *vector_dst, struct vector *vector_src, int dst_index)
@@ -432,6 +532,8 @@ int vector_insert(struct vector *vector_dst, struct vector *vector_src, int dst_
 
 void vector_pop(struct vector *vector)
 {
+    if (!vector || vector->count == 0)
+        return;
 
     // Popping from the vector will just decrement the index, no need to free memory
     // the next push will overwrite it.
@@ -609,43 +711,24 @@ out:
 
 int vector_group_vector_remove(struct vector_group *vector_group, struct vector *vector)
 {
-    return vector_pop_ptr_value(vector_group->vectors, &vector);
+    return vector_pop_ptr_value(vector_group->vectors, vector);
 }
 
 void *vector_group_peek(struct vector_group *vector_group)
 {
-    if (!vector_group->pvector)
+    while (vector_group->pvector)
     {
-        // Null vector, then we are done with the peek
-        return NULL;
+        void *data = vector_peek_at(vector_group->pvector, vector_group->pindex);
+        if (data)
+        {
+            vector_group->pindex++;
+            return data;
+        }
+        vector_group->pvindex++;
+        vector_group->pindex = 0;
+        vector_group->pvector = vector_peek_ptr_at(vector_group->vectors, vector_group->pvindex);
     }
-
-    // We have a pvector great, lets extract the next index
-    void *data = vector_at(vector_group->pvector, vector_group->pindex);
-    // Are we in bounds? Yes then this vector is the correct one
-    if (vector_group->pindex < vector_count(vector_group->pvector))
-    {
-        vector_group->pindex++;
-        return data;
-    }
-
-    // We have a problem that we have overflowed, our index exceeds
-    // the bounds
-    // lets switch to the following vector
-    vector_group->pvindex++;
-    // Reset the peek index now we have a new vector.
-    vector_group->pindex = 0;
-    struct vector* new_vector = vector_at_ptr(vector_group->vectors, vector_group->pvindex);
-    if (!new_vector)
-    {
-        // we peeked as far as we can, we have exausted all possible vectors
-        return NULL;
-    }
-
-    vector_group->pvector = new_vector;
-    // We can do a bit of recursion now that the vector has moved forward
-    // acceptable for now could be a problem if stack gets too large..
-    return vector_group_peek(vector_group);
+    return NULL;
 }
 
 void *vector_group_peek_ptr(struct vector_group *vector_group)
@@ -660,6 +743,8 @@ void *vector_group_peek_ptr(struct vector_group *vector_group)
 
 int vector_group_vector_for_index(struct vector_group *vector_group, int index, struct vector **vector_out, int* rel_index_out)
 {
+    if (index < 0 || !vector_out)
+        return -1;
     int res = -1;
     int total_vec_elem_count_current = 0;
     struct vector *vec_chosen = NULL;
@@ -680,6 +765,8 @@ int vector_group_vector_for_index(struct vector_group *vector_group, int index, 
                 // The index is within bounds this is the correct vector
                 vec_chosen = vector;
                 rel_index = lindex;
+                vector_group->pvindex = vector_group->vectors->pindex - 1;
+                res = 0;
                 break;
             }
             total_vec_elem_count_current += vec_t_elem;

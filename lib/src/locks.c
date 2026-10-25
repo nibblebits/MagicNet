@@ -1,7 +1,9 @@
 #include "locks.h"
 #include <pthread.h>
-#include <bool.h>
+#include <stdbool.h>
+#include <stdlib.h>
 #include "vector.h"
+#include "log.h"
 
 struct vector *vec_of_locks;
 pthread_mutex_t vec_lock;
@@ -29,13 +31,18 @@ int magicnet_lock_system_init()
 void magicnet_lock_new(void *data)
 {
     struct magicnet_lock *lock = calloc(1, sizeof(struct magicnet_lock));
+    if (!lock)
+        return;
     lock->data = data;
     if (pthread_mutex_init(&lock->lock, NULL) != 0)
     {
         magicnet_log("Failed to initialize the lock\n");
-        return false;
+        free(lock);
+        return;
     }
+    pthread_mutex_lock(&vec_lock);
     vector_push(vec_of_locks, &lock);
+    pthread_mutex_unlock(&vec_lock);
 }
 
 struct magicnet_lock *magicnet_lock_find_for_data_no_locks(void *data)
@@ -75,7 +82,9 @@ void magicnet_lock_remove(void *data)
     if (found_lock)
     {
         pthread_mutex_lock(&found_lock->lock);
+        pthread_mutex_lock(&vec_lock);
         found_lock->data = NULL;
+        pthread_mutex_unlock(&vec_lock);
         pthread_mutex_unlock(&found_lock->lock);
     }
 }
@@ -89,6 +98,14 @@ bool magicnet_lock(void *data)
     if (found_lock)
     {
         pthread_mutex_lock(&found_lock->lock);
+        pthread_mutex_lock(&vec_lock);
+        bool still_valid = found_lock->data == data;
+        pthread_mutex_unlock(&vec_lock);
+        if (!still_valid)
+        {
+            pthread_mutex_unlock(&found_lock->lock);
+            return false;
+        }
     }
     return found_lock != NULL;
 }
@@ -99,7 +116,7 @@ bool magicnet_unlock(void *data)
     found_lock = magicnet_lock_find_for_data(data);
     if (found_lock)
     {
-        pthread_mutex_unlock(found_lock);
+        pthread_mutex_unlock(&found_lock->lock);
     }
     return found_lock != NULL;
 }

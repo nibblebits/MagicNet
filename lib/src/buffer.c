@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <memory.h>
+#include <string.h>
+#include <limits.h>
 int buffer_write_bytes_default_handler(struct buffer *buffer, void *ptr, size_t amount);
 int buffer_read_bytes_default_handler(struct buffer *buffer, void *ptr, size_t amount);
 
@@ -13,8 +15,11 @@ struct buffer *buffer_create()
 
 struct buffer *buffer_clone(struct buffer *buffer_in)
 {
+    if (!buffer_in || buffer_in->len < 0 || buffer_in->msize < buffer_in->len ||
+        (buffer_in->msize && !buffer_in->data))
+        return NULL;
     int res = 0;
-    struct buffer *cloned_buffer = buffer_create();
+    struct buffer *cloned_buffer = calloc(1, sizeof(*cloned_buffer));
     if (!cloned_buffer)
     {
         res = -1;
@@ -22,18 +27,21 @@ struct buffer *buffer_clone(struct buffer *buffer_in)
     }
 
     memcpy(cloned_buffer, buffer_in, sizeof(*cloned_buffer));
-    cloned_buffer->data = calloc(buffer_in->msize, 1);
+    cloned_buffer->flags &= ~BUFFER_FLAG_WRAPPED;
+    cloned_buffer->data = calloc(buffer_in->msize ? buffer_in->msize : 1, 1);
     if (!cloned_buffer->data)
     {
         res = -1;
         goto out;
     }
 
-    memcpy(cloned_buffer->data, buffer_in->data, buffer_in->msize);
+    if (buffer_in->len)
+        memcpy(cloned_buffer->data, buffer_in->data, buffer_in->len);
 
     // We shall inform the buffer that its been cloned
     // the owner is responsible for cloning his private data into cloned_buffer.
-    res = buffer_in->buffer_cloned(buffer_in, cloned_buffer);
+    if (buffer_in->buffer_cloned)
+        res = buffer_in->buffer_cloned(buffer_in, cloned_buffer);
     if (res < 0)
     {
         // The buffer owner has refused the clone.
@@ -42,7 +50,8 @@ struct buffer *buffer_clone(struct buffer *buffer_in)
 out:
     if (res < 0)
     {
-        free(cloned_buffer->data);
+        if (cloned_buffer)
+            free(cloned_buffer->data);
         free(cloned_buffer);
         cloned_buffer = NULL;
     }
@@ -59,6 +68,8 @@ struct buffer *buffer_create_with_handler(BUFFER_WRITE_BYTES_FUNCTION write_byte
 {
     int res = 0;
     struct buffer *buf = calloc(sizeof(struct buffer), 1);
+    if (!buf)
+        return NULL;
     // valgrind complains bytes uninitialized but calloc setss to zero
     //  odd false positive perhaps.
     buf->data = calloc(BUFFER_REALLOC_AMOUNT, 1);
@@ -98,12 +109,17 @@ out:
 
 struct buffer *buffer_wrap(void *data, size_t size)
 {
+    if (size > INT_MAX || (size && !data))
+        return NULL;
     struct buffer *buf = calloc(sizeof(struct buffer), 1);
+    if (!buf)
+        return NULL;
     buf->data = data;
     buf->len = size;
     buf->msize = size;
     buf->read_bytes = buffer_read_bytes_default_handler;
     buf->write_bytes = buffer_write_bytes_default_handler;
+    buf->buffer_cloned = buffer_cloned_default_handler;
     buf->flags |= BUFFER_FLAG_WRAPPED;
     return buf;
 }
@@ -123,10 +139,35 @@ void *buffer_private_get(struct buffer *buffer)
     return buffer->private_data;
 }
 
+static int buffer_reserve(struct buffer *buffer, size_t capacity)
+{
+    if (!buffer || buffer->msize < 0 || capacity > INT_MAX)
+        return -1;
+    if (capacity <= (size_t)buffer->msize)
+        return 0;
+    if (capacity <= INT_MAX - BUFFER_REALLOC_AMOUNT)
+        capacity += BUFFER_REALLOC_AMOUNT;
+    void *data;
+    if (buffer->flags & BUFFER_FLAG_WRAPPED)
+    {
+        data = malloc(capacity);
+        if (data && buffer->len)
+            memcpy(data, buffer->data, buffer->len);
+    }
+    else
+        data = realloc(buffer->data, capacity);
+    if (!data)
+        return -1;
+    buffer->data = data;
+    buffer->msize = capacity;
+    buffer->flags &= ~BUFFER_FLAG_WRAPPED;
+    return 0;
+}
+
 void buffer_extend(struct buffer *buffer, size_t size)
 {
-    buffer->data = realloc(buffer->data, buffer->msize + size);
-    buffer->msize += size;
+    if (buffer && buffer->msize >= 0 && size <= (size_t)(INT_MAX - buffer->msize))
+        buffer_reserve(buffer, (size_t)buffer->msize + size);
 }
 
 int buffer_memory_len(struct buffer* buffer)
@@ -136,11 +177,8 @@ int buffer_memory_len(struct buffer* buffer)
 
 void buffer_need(struct buffer *buffer, size_t size)
 {
-    if (buffer->msize <= (buffer->len + size))
-    {
-        size += BUFFER_REALLOC_AMOUNT;
-        buffer_extend(buffer, size);
-    }
+    if (buffer && buffer->len >= 0 && size <= (size_t)(INT_MAX - buffer->len))
+        buffer_reserve(buffer, (size_t)buffer->len + size);
 }
 
 void buffer_empty(struct buffer *buffer)
@@ -157,42 +195,36 @@ void buffer_empty(struct buffer *buffer)
     buffer->rindex = 0;
     buffer->len = 0;
 }
+static void buffer_vprintf(struct buffer *buffer, const char *fmt, va_list args)
+{
+    va_list copy;
+    va_copy(copy, args);
+    int len = vsnprintf(NULL, 0, fmt, copy);
+    va_end(copy);
+    if (len < 0 || len == INT_MAX)
+        return;
+    char *text = malloc((size_t)len + 1);
+    if (!text)
+        return;
+    if (vsnprintf(text, (size_t)len + 1, fmt, args) == len)
+        buffer_write_bytes(buffer, text, len);
+    free(text);
+}
+
 void buffer_printf(struct buffer *buffer, const char *fmt, ...)
 {
-    struct buffer *str_buf = buffer_create();
-    // Temporary, this is a limitation we are guessing the size is no more than 2048
-    int len = 2048;
-    buffer_extend(str_buf, len);
-
     va_list args;
     va_start(args, fmt);
-    int index = buffer->len;
-
-    int actual_len = vsnprintf(&str_buf->data[0], len, fmt, args);
-    str_buf->len += actual_len;
+    buffer_vprintf(buffer, fmt, args);
     va_end(args);
-
-    buffer_write_bytes(buffer, str_buf->data, str_buf->len);
-    buffer_free(str_buf);
 }
 
 void buffer_printf_no_terminator(struct buffer *buffer, const char *fmt, ...)
 {
-    struct buffer *str_buf = buffer_create();
-    // Temporary, this is a limitation we are guessing the size is no more than 2048
-    int len = 2048;
-    buffer_extend(str_buf, len);
-
     va_list args;
     va_start(args, fmt);
-    int index = buffer->len;
-
-    int actual_len = vsnprintf(&str_buf->data[0], len, fmt, args);
-    str_buf->len += actual_len - 1;
+    buffer_vprintf(buffer, fmt, args);
     va_end(args);
-
-    buffer_write_bytes(buffer, str_buf->data, str_buf->len);
-    buffer_free(str_buf);
 }
 
 void buffer_write(struct buffer *buffer, char c)
@@ -213,8 +245,10 @@ void buffer_shift_right_at_position(struct buffer *buffer, int index, int amount
 
     // first how much do we need
     // amount will always be the amount to shift the stream thus its the memory needed
-    int amount_mem_needed = amount;
-    buffer_need(buffer, amount_mem_needed);
+    if (!buffer || index < 0 || index > buffer->len || amount <= 0 ||
+        amount > INT_MAX - buffer->len ||
+        buffer_reserve(buffer, (size_t)buffer->len + amount) < 0)
+        return;
 
     
     // Now we have the memory no possible overflow
@@ -237,26 +271,65 @@ void buffer_shift_right_at_position(struct buffer *buffer, int index, int amount
 
 int buffer_insert(struct buffer *buffer, int index, void *data, size_t len)
 {
+    if (!buffer || index < 0 || index > buffer->len ||
+        len > (size_t)(INT_MAX - buffer->len) || (len && !data))
+        return -1;
+    void *copy = NULL;
+    if (len && (uintptr_t)data >= (uintptr_t)buffer->data &&
+        (uintptr_t)data - (uintptr_t)buffer->data < (size_t)buffer->msize)
+    {
+        size_t offset = (uintptr_t)data - (uintptr_t)buffer->data;
+        if (offset > (size_t)buffer->len || len > (size_t)buffer->len - offset)
+            return -1;
+        copy = malloc(len);
+        if (!copy)
+            return -1;
+        memcpy(copy, data, len);
+        data = copy;
+    }
+    if (buffer_reserve(buffer, (size_t)buffer->len + len) < 0)
+    {
+        free(copy);
+        return -1;
+    }
     // Make memory for the insertation.
     buffer_shift_right_at_position(buffer, index, len);
 
     // Move the data into the region
-    memcpy(&buffer->data[index], data, len);
+    if (len)
+        memcpy(&buffer->data[index], data, len);
+    free(copy);
 
     return 0;
 }
 
 int buffer_write_bytes_default_handler(struct buffer *buffer, void *ptr, size_t amount)
 {
-    int res = 0;
-    buffer_need(buffer, amount);
-    memcpy(&buffer->data[buffer->len], ptr, amount);
+    if (!buffer || buffer->len < 0 || buffer->len > buffer->msize ||
+        amount > (size_t)(INT_MAX - buffer->len) || (amount && !ptr))
+        return -1;
+    size_t offset = 0;
+    int aliases = amount && (uintptr_t)ptr >= (uintptr_t)buffer->data &&
+                  (uintptr_t)ptr - (uintptr_t)buffer->data < (size_t)buffer->msize;
+    if (aliases)
+    {
+        offset = (uintptr_t)ptr - (uintptr_t)buffer->data;
+        if (offset > (size_t)buffer->len || amount > (size_t)buffer->len - offset)
+            return -1;
+    }
+    if (buffer_reserve(buffer, (size_t)buffer->len + amount) < 0)
+        return -1;
+    if (aliases)
+        ptr = buffer->data + offset;
+    if (amount)
+        memmove(&buffer->data[buffer->len], ptr, amount);
     buffer->len += amount;
-    res = amount;
-    return res;
+    return amount;
 }
 int buffer_write_bytes(struct buffer *buffer, void *ptr, size_t amount)
 {
+    if (!buffer || !buffer->write_bytes || amount > INT_MAX || (amount && !ptr))
+        return -1;
     return buffer->write_bytes(buffer, ptr, amount);
 }
 
@@ -309,7 +382,7 @@ void *buffer_ptr(struct buffer *buffer)
 
 char buffer_read(struct buffer *buffer)
 {
-    if (buffer->rindex >= buffer->len)
+    if (!buffer || buffer->rindex < 0 || buffer->rindex >= buffer->len)
     {
         return -1;
     }
@@ -321,11 +394,14 @@ char buffer_read(struct buffer *buffer)
 int buffer_read_bytes_default_handler(struct buffer *buffer, void *ptr, size_t amount)
 {
     int res = 0;
-    if (buffer->rindex + amount > buffer->len)
+    if (!buffer || buffer->rindex < 0 || buffer->rindex > buffer->len ||
+        buffer->len > buffer->msize || amount > (size_t)(buffer->len - buffer->rindex) ||
+        amount > INT_MAX || (amount && !ptr))
     {
         return -1;
     }
-    memcpy(ptr, &buffer->data[buffer->rindex], amount);
+    if (amount)
+        memmove(ptr, &buffer->data[buffer->rindex], amount);
     buffer->rindex += amount;
     res = amount;
     return res;
@@ -334,6 +410,8 @@ int buffer_read_bytes_default_handler(struct buffer *buffer, void *ptr, size_t a
 // Read bytes
 int buffer_read_bytes(struct buffer *buffer, void *ptr, size_t amount)
 {
+    if (!buffer || !buffer->read_bytes || amount > INT_MAX || (amount && !ptr))
+        return -1;
     return buffer->read_bytes(buffer, ptr, amount);
 }
 
@@ -389,7 +467,7 @@ int buffer_read_float(struct buffer *buffer, float *float_out)
 
 char buffer_peek(struct buffer *buffer)
 {
-    if (buffer->rindex >= buffer->len)
+    if (!buffer || buffer->rindex < 0 || buffer->rindex >= buffer->len)
     {
         return -1;
     }
@@ -399,6 +477,8 @@ char buffer_peek(struct buffer *buffer)
 
 void buffer_free(struct buffer *buffer)
 {
+    if (!buffer)
+        return;
     if (!(buffer->flags & BUFFER_FLAG_WRAPPED))
     {
         if (buffer->data)

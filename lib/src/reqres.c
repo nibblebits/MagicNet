@@ -14,15 +14,14 @@
 #include "log.h"
 int magicnet_reqres_poll(struct magicnet_nthread_action *action);
 static REQUEST_RESPONSE_HANDLER_FUNCTION request_response_handlers[MAGICNET_REQRES_MAX_HANDLERS] = {0};
+static pthread_mutex_t request_response_handlers_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // test handler...
 int magicnet_reqres_helloworld_handler(struct magicnet_request_input_data *input_data, struct magicnet_request_response_output_data **output_data_out)
 {
-    char *helloworld = calloc(1, strlen("hello world"));
-    strncpy(helloworld, "hello world", strlen("hello world"));
-    struct magicnet_request_response_output_data *output_data = magicnet_reqres_output_data_create(helloworld, strlen("hello world"));
+    struct magicnet_request_response_output_data *output_data = magicnet_reqres_output_data_create("hello world", strlen("hello world"));
     *output_data_out = output_data;
-    return 0;
+    return output_data ? 0 : -1;
 }
 
 int magicnet_reqres_init()
@@ -36,11 +35,18 @@ int magicnet_reqres_init()
 struct magicnet_request_input_data *magicnet_reqres_input_data_create(void *input_data_ptr, size_t size)
 {
     struct magicnet_request_input_data *input_data = calloc(1, sizeof(struct magicnet_request_input_data));
+    if (!input_data)
+        return NULL;
     if (input_data_ptr == NULL || size == 0)
     {
         return input_data;
     }
     input_data->input = calloc(size, sizeof(char));
+    if (!input_data->input)
+    {
+        free(input_data);
+        return NULL;
+    }
     input_data->size = size;
     memcpy(input_data->input, input_data_ptr, size);
     return input_data;
@@ -59,6 +65,8 @@ struct magicnet_request_response_output_data *magicnet_reqres_output_data_create
 {
     int res = 0;
     struct magicnet_request_response_output_data *output_data = calloc(1, sizeof(struct magicnet_request_response_output_data));
+    if (!output_data)
+        return NULL;
 
     // We are allowed outputs of NULL value.
     if (output_data_ptr && size > 0)
@@ -103,6 +111,8 @@ struct magicnet_request_response_output_data *magicnet_reqres_output_data_clone(
 
 void magicnet_reqres_output_data_free(struct magicnet_request_response_output_data *output_data)
 {
+    if (!output_data)
+        return;
     if (output_data->output)
     {
         free(output_data->output);
@@ -112,6 +122,8 @@ void magicnet_reqres_output_data_free(struct magicnet_request_response_output_da
 
 void magicnet_reqres_input_data_free(struct magicnet_request_input_data *input_data)
 {
+    if (!input_data)
+        return;
     if (input_data->input)
     {
         free(input_data->input);
@@ -182,19 +194,36 @@ out:
     return reqres;
 }
 
-void magicnet_reqres_free(struct magicnet_reqres *reqres)
+static void magicnet_reqres_destroy(struct magicnet_reqres *reqres)
 {
     if (reqres->requests)
     {
+        while (!vector_empty(reqres->requests))
+            magicnet_reqres_request_free(vector_front_ptr_pop(reqres->requests));
         vector_free(reqres->requests);
     }
 
     if (reqres->responses)
     {
+        while (!vector_empty(reqres->responses))
+            magicnet_reqres_response_free(vector_front_ptr_pop(reqres->responses));
         vector_free(reqres->responses);
     }
-
+    pthread_mutex_destroy(&reqres->mutex);
     free(reqres);
+}
+
+void magicnet_reqres_free(struct magicnet_reqres *reqres)
+{
+    if (!reqres)
+        return;
+    pthread_mutex_lock(&reqres->mutex);
+    reqres->closing = true;
+    bool polling = reqres->polling;
+    pthread_mutex_unlock(&reqres->mutex);
+    // An installed action keeps the object alive until the worker retires it.
+    if (!polling)
+        magicnet_reqres_destroy(reqres);
 }
 
 void magicnet_reqres_signal_desc_from_id(int id, struct magicnet_signal_desc *desc)
@@ -218,6 +247,8 @@ struct magicnet_reqres_request *magicnet_reqres_request_new(int id, int type, in
     magicnet_reqres_signal_desc_from_id(signal_id, &request->signal_desc);
 
     request->data = magicnet_reqres_input_data_clone(input_data);
+    if (!request->data)
+        res = -1;
     // null data might be allowed..
 out:
     if (res < 0)
@@ -284,6 +315,8 @@ void magicnet_reqres_request_free(struct magicnet_reqres_request *req)
 int magicnet_reqres_request_push(struct magicnet_reqres *reqres, struct magicnet_reqres_request *req)
 {
     int res = 0;
+    if (reqres->closing || vector_count(reqres->requests) >= MAGICNET_MAX_AWAITING_PACKETS)
+        return -1;
 
     // For memory safety the request needs to be cloned before pushed
     // so we maintain our own ownership
@@ -357,14 +390,30 @@ struct magicnet_reqres_response *magicnet_reqres_response_clone(struct magicnet_
     // these datas are allowed to be null
     res_clone->input_data = magicnet_reqres_input_data_clone(res->input_data);
     res_clone->output_data = magicnet_reqres_output_data_clone(res->output_data);
+    if (!res_clone->input_data || !res_clone->output_data)
+    {
+        magicnet_reqres_response_free(res_clone);
+        res_clone = NULL;
+    }
 
 out:
     return res_clone;
+}
+
+void magicnet_reqres_response_free(struct magicnet_reqres_response *response)
+{
+    if (!response)
+        return;
+    magicnet_reqres_input_data_free(response->input_data);
+    magicnet_reqres_output_data_free(response->output_data);
+    free(response);
 }
 /// lag is a bit unbareable
 int magicnet_reqres_response_push(struct magicnet_reqres *reqres, struct magicnet_reqres_response *reqres_res)
 {
     int res = 0;
+    if (reqres->closing || vector_count(reqres->responses) >= MAGICNET_MAX_AWAITING_PACKETS)
+        return -1;
     // Yeah we should probably clone here too
     // we will think abotu shared pointers another time
     // memory safety is important right now
@@ -399,11 +448,14 @@ out:
 int magicnet_reqres_request_obj(struct magicnet_client *client, int type, struct magicnet_request_input_data *input_data, struct magicnet_request_response_output_data **output_data_out)
 {
     int res = 0;
+    if (!output_data_out)
+        return -1;
+    *output_data_out = NULL;
 
     struct magicnet_packet *req_packet = magicnet_packet_new();
     struct magicnet_reqres_response *reqres_res = NULL;
     struct magicnet_signal *signal = magicnet_signal_find_free("reqres-request");
-    if (!signal)
+    if (!signal || !req_packet)
     {
         res = -1;
         goto out;
@@ -453,27 +505,30 @@ int magicnet_reqres_request_obj(struct magicnet_client *client, int type, struct
 
     // Data is cloned belongs to the owner who called this function now.
     *output_data_out = magicnet_reqres_output_data_clone(reqres_res->output_data);
+    if (!*output_data_out)
+        res = -1;
 
     // Our popped copy can be deleted
 
 out:
-    if (reqres_res)
-    {
-        magicnet_reqres_output_data_free(reqres_res->output_data);
-        reqres_res->output_data = NULL;
-    }
+    magicnet_reqres_response_free(reqres_res);
+    if (signal)
+        magicnet_signal_release(signal);
     magicnet_packet_free(req_packet);
     return res;
 }
 
 int reqres_handler_available(int type)
 {
-    if (type < 0 || type > MAGICNET_REQRES_MAX_HANDLERS)
+    if (type < 0 || type >= MAGICNET_REQRES_MAX_HANDLERS)
     {
         return MAGICNET_ERROR_OUT_OF_BOUNDS;
     }
 
-    if (request_response_handlers[type] != 0)
+    pthread_mutex_lock(&request_response_handlers_lock);
+    bool available = request_response_handlers[type] == NULL;
+    pthread_mutex_unlock(&request_response_handlers_lock);
+    if (!available)
     {
         return MAGICNET_ERROR_ALREADY_EXISTANT;
     }
@@ -483,25 +538,26 @@ int reqres_handler_available(int type)
 
 int reqres_register_handler(REQUEST_RESPONSE_HANDLER_FUNCTION handler, int type)
 {
-    int res = 0;
-    res = reqres_handler_available(type);
-    if (res < 0)
-    {
-        goto out;
-    }
-    request_response_handlers[type] = handler;
-
-out:
+    if (type < 0 || type >= MAGICNET_REQRES_MAX_HANDLERS || !handler)
+        return MAGICNET_ERROR_OUT_OF_BOUNDS;
+    pthread_mutex_lock(&request_response_handlers_lock);
+    int res = request_response_handlers[type] ? MAGICNET_ERROR_ALREADY_EXISTANT : 0;
+    if (res == 0)
+        request_response_handlers[type] = handler;
+    pthread_mutex_unlock(&request_response_handlers_lock);
     return res;
 }
 
 REQUEST_RESPONSE_HANDLER_FUNCTION magicnet_reqres_get_handler(int type)
 {
-    if (type < 0 || type > MAGICNET_REQRES_MAX_HANDLERS)
+    if (type < 0 || type >= MAGICNET_REQRES_MAX_HANDLERS)
     {
         return 0;
     }
-    return request_response_handlers[type];
+    pthread_mutex_lock(&request_response_handlers_lock);
+    REQUEST_RESPONSE_HANDLER_FUNCTION handler = request_response_handlers[type];
+    pthread_mutex_unlock(&request_response_handlers_lock);
+    return handler;
 }
 
 struct magicnet_reqres_response *magicnet_reqres_response_new(int type, int id, int flags, struct magicnet_signal_desc *signal_desc, struct magicnet_request_input_data *input_data, struct magicnet_request_response_output_data *output_data, void *private)
@@ -539,14 +595,17 @@ int magicnet_reqres_request_process_failure_push(struct magicnet_reqres *reqres,
 
     input_data = req->data;
     reqres_res = magicnet_reqres_response_new(req->type, req->id, flags, &req->signal_desc, input_data, output_data, NULL);
-    if (reqres_res < 0)
+    if (!reqres_res)
     {
+        res = -1;
         goto out;
     }
 
     res = magicnet_reqres_response_push(reqres, reqres_res);
 out:
-    // cleanup later..
+    // The queue owns a deep clone; input_data is borrowed from req.
+    free(reqres_res);
+    magicnet_reqres_output_data_free(output_data);
     return res;
 }
 int magicnet_reqres_request_process(struct magicnet_reqres *reqres, struct magicnet_reqres_request *req)
@@ -589,7 +648,9 @@ int magicnet_reqres_request_process(struct magicnet_reqres *reqres, struct magic
     res = magicnet_reqres_response_push(reqres, response);
 
 out:
-    // cleanup later...
+    // The response queue owns a clone, and req still owns its input.
+    free(response);
+    magicnet_reqres_output_data_free(output_data);
     return res;
 }
 
@@ -603,18 +664,42 @@ void magicnet_reqres_unlock(struct magicnet_reqres *reqres)
     pthread_mutex_unlock(&reqres->mutex);
 }
 
+static void magicnet_reqres_poll_free(struct magicnet_nthread_action *action, void *private_data)
+{
+    struct magicnet_reqres *reqres = private_data;
+    magicnet_reqres_lock(reqres);
+    reqres->polling = false;
+    bool closing = reqres->closing;
+    magicnet_reqres_unlock(reqres);
+    if (closing)
+        magicnet_reqres_destroy(reqres);
+}
+
 int magicnet_reqres_begin_polling(struct magicnet_reqres *reqres)
 {
     int res = 0;
+    if (!reqres)
+        return -1;
+    magicnet_reqres_lock(reqres);
+    if (reqres->polling || reqres->closing)
+    {
+        magicnet_reqres_unlock(reqres);
+        return -1;
+    }
     struct magicnet_nthread_action *poll_action = NULL;
-    poll_action = magicnet_threads_action_new(magicnet_reqres_poll, reqres, NULL);
+    poll_action = magicnet_threads_action_new(magicnet_reqres_poll, reqres, magicnet_reqres_poll_free);
     if (!poll_action)
     {
         res = -1;
         goto out;
     }
     res = magicnet_threads_push_action(poll_action);
+    if (res < 0)
+        free(poll_action);
+    else
+        reqres->polling = true;
 out:
+    magicnet_reqres_unlock(reqres);
     return res;
 }
 
@@ -624,6 +709,11 @@ int magicnet_reqres_poll(struct magicnet_nthread_action *action)
     struct magicnet_reqres *reqres = action->private;
 
     magicnet_reqres_lock(reqres);
+    if (reqres->closing)
+    {
+        magicnet_reqres_unlock(reqres);
+        return MAGICNET_ACTION_POLL_END;
+    }
     // NO while loop because this is a thread pool
     // we will deal with one per cycle..
     if (magicnet_reqres_request_count(reqres) > 0)
@@ -637,6 +727,7 @@ int magicnet_reqres_poll(struct magicnet_nthread_action *action)
         }
 
         res = magicnet_reqres_request_process(reqres, req);
+        magicnet_reqres_request_free(req);
         if (res < 0)
         {
             goto out;

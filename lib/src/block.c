@@ -7,7 +7,6 @@
 #include "key.h"
 #include <stdio.h>
 #include <string.h>
-#include <dirent.h>
 #include <pthread.h>
 #include <stdbool.h>
 
@@ -98,6 +97,8 @@ void block_transaction_vector_free(struct vector *vector)
 
 void block_transaction_group_free(struct block_transaction_group *transaction_group)
 {
+    if (!transaction_group)
+        return;
     for (int i = 0; i < transaction_group->total_transactions; i++)
     {
         if (!transaction_group->transactions[i])
@@ -105,25 +106,30 @@ void block_transaction_group_free(struct block_transaction_group *transaction_gr
             continue;
         }
 
-        if (transaction_group->transactions[i]->data.ptr)
-        {
-            free(transaction_group->transactions[i]->data.ptr);
-        }
-        free(transaction_group->transactions[i]);
+        block_transaction_free(transaction_group->transactions[i]);
     }
     free(transaction_group);
 }
 struct block_transaction_group *block_transaction_group_clone(struct block_transaction_group *transaction_group_in)
 {
-    if (!transaction_group_in)
+    if (!transaction_group_in || transaction_group_in->total_transactions < 0 ||
+        transaction_group_in->total_transactions > MAGICNET_MAX_TOTAL_TRANSACTIONS_IN_BLOCK)
     {
         return NULL;
     }
 
     struct block_transaction_group *cloned_transaction_group = block_transaction_group_new();
+    if (!cloned_transaction_group)
+        return NULL;
     for (int i = 0; i < transaction_group_in->total_transactions; i++)
     {
         cloned_transaction_group->transactions[i] = block_transaction_clone(transaction_group_in->transactions[i]);
+        if (!cloned_transaction_group->transactions[i])
+        {
+            block_transaction_group_free(cloned_transaction_group);
+            return NULL;
+        }
+        cloned_transaction_group->total_transactions++;
     }
     cloned_transaction_group->total_transactions = transaction_group_in->total_transactions;
     memcpy(cloned_transaction_group->hash, transaction_group_in->hash, sizeof(cloned_transaction_group->hash));
@@ -138,16 +144,29 @@ struct block_transaction *block_transaction_new()
 
 void block_transaction_free(struct block_transaction *transaction)
 {
+    if (!transaction)
+        return;
+    free(transaction->data.ptr);
     free(transaction);
 }
 
 struct block_transaction *block_transaction_build(const char *program_name, char *data, size_t data_len)
 {
+    if (!program_name || data_len > MAGICNET_MAX_SIZE_FOR_TRANSACTION_DATA || (data_len && !data))
+        return NULL;
     struct block_transaction *transaction = block_transaction_new();
-    strncpy(transaction->data.program_name, program_name, sizeof(transaction->data.program_name));
+    if (!transaction)
+        return NULL;
+    strncpy(transaction->data.program_name, program_name, sizeof(transaction->data.program_name) - 1);
     transaction->data.size = data_len;
-    transaction->data.ptr = calloc(1, data_len);
-    memcpy(transaction->data.ptr, data, data_len);
+    transaction->data.ptr = data_len ? malloc(data_len) : NULL;
+    if (data_len && !transaction->data.ptr)
+    {
+        block_transaction_free(transaction);
+        return NULL;
+    }
+    if (data_len)
+        memcpy(transaction->data.ptr, data, data_len);
     transaction->data.time = time(NULL);
     return transaction;
 }
@@ -206,7 +225,8 @@ int block_transaction_hash_and_sign(struct block_transaction *transaction)
 int block_transaction_add(struct block_transaction_group *transaction_group, struct block_transaction *transaction)
 {
     int res = 0;
-    if (transaction_group->total_transactions >= MAGICNET_MAX_TOTAL_TRANSACTIONS_IN_BLOCK)
+    if (!transaction_group || !transaction || transaction_group->total_transactions < 0 ||
+        transaction_group->total_transactions >= MAGICNET_MAX_TOTAL_TRANSACTIONS_IN_BLOCK)
     {
         res = -1;
         goto out;
@@ -532,11 +552,22 @@ int block_transaction_valid(struct block_transaction *transaction)
 
 struct block_transaction *block_transaction_clone(struct block_transaction *transaction)
 {
+    if (!transaction || transaction->data.size < 0 ||
+        transaction->data.size > MAGICNET_MAX_SIZE_FOR_TRANSACTION_DATA ||
+        (transaction->data.size && !transaction->data.ptr))
+        return NULL;
     struct block_transaction *cloned_transaction = block_transaction_new();
+    if (!cloned_transaction)
+        return NULL;
     memcpy(cloned_transaction, transaction, sizeof(struct block_transaction));
     if (transaction->data.ptr)
     {
         cloned_transaction->data.ptr = calloc(1, transaction->data.size);
+        if (transaction->data.size && !cloned_transaction->data.ptr)
+        {
+            free(cloned_transaction);
+            return NULL;
+        }
         memcpy(cloned_transaction->data.ptr, transaction->data.ptr, transaction->data.size);
     }
     return cloned_transaction;
@@ -840,7 +871,7 @@ const char *block_hash_create(struct block *block, char *hash_out)
 bool block_prev_hash_exists(struct block *block)
 {
     char empty_hash[SHA256_STRING_LENGTH];
-    bzero(empty_hash, sizeof(empty_hash));
+    memset(empty_hash, 0, sizeof(empty_hash));
     return memcmp(block->prev_hash, empty_hash, sizeof(empty_hash)) != 0;
 }
 

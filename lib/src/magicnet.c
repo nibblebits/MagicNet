@@ -9,17 +9,23 @@
 #include <memory.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <limits.h>
 
 /**
  * @brief A vector of struct magicnet_registered_structure determines the registered
  * structures for this client.
  */
 static struct vector *structure_vec;
+static pthread_mutex_t structure_lock = PTHREAD_MUTEX_INITIALIZER;
 /**
  * @brief Registered program vector with the possible programs struct magicnet_program
  *
  */
 static struct vector *program_vec;
+static pthread_mutex_t program_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool init_attempted;
+static int init_result = -1;
 
 struct magicnet_transactions *magicnet_transactions_new(struct vector *block_transactions_vec);
 int magicnet_program_client_thread_poll(struct magicnet_nthread_action *action);
@@ -27,18 +33,27 @@ void magicnet_program_client_thread_poll_free(struct magicnet_nthread_action *ac
 
 int mn_set_flags;
 
-// not a multi-threading problem... hmm..
-extern pthread_mutex_t tmp_mutex;
 
 int magicnet_init(int flags, int t_threads)
 {
+    if (t_threads < 0)
+        return -1;
+    pthread_mutex_lock(&init_lock);
+    if (init_attempted)
+    {
+        int res = init_result;
+        pthread_mutex_unlock(&init_lock);
+        return res;
+    }
+    init_attempted = true;
     structure_vec = vector_create(sizeof(struct magicnet_registered_structure));
-    program_vec = vector_create(sizeof(struct magicnet_program));
+    program_vec = vector_create(sizeof(struct magicnet_program *));
+    if (!structure_vec || !program_vec)
+        goto out;
     srand(time(NULL));
     mn_set_flags = flags;
 
     magicnet_shared_ptr_system_init();
-    pthread_mutex_init(&tmp_mutex, NULL);
 
     if (t_threads == 0)
     {
@@ -46,19 +61,18 @@ int magicnet_init(int flags, int t_threads)
         t_threads = 1;
     }
 
-    // Let's get those threads going.
-    magicnet_threads_init(t_threads);
-
     int res = magicnet_signals_init();
     if (res < 0)
-    {
-        printf("Failed to initialize signals\n");
-        return res;
-    }
+        goto out;
 
-    magicnet_reqres_init();
-
-    return 0;
+    res = magicnet_reqres_init();
+    if (res < 0)
+        goto out;
+    // Publish work only after all services used by workers are initialized.
+    init_result = magicnet_threads_init(t_threads);
+out:
+    pthread_mutex_unlock(&init_lock);
+    return init_result;
 }
 
 int magicnet_flags()
@@ -66,22 +80,27 @@ int magicnet_flags()
     return mn_set_flags;
 }
 
-int magicnet_get_structure(int type, struct magicnet_registered_structure *struct_out)
+static int magicnet_get_structure_unlocked(long type, struct magicnet_registered_structure *struct_out)
 {
-    vector_set_peek_pointer(structure_vec, 0);
-    int res = -1;
-    struct magicnet_registered_structure *current_struct = vector_peek(structure_vec);
-    while (current_struct)
+    if (!structure_vec || !struct_out)
+        return -1;
+    for (int i = 0; i < vector_count(structure_vec); i++)
     {
+        struct magicnet_registered_structure *current_struct = vector_at(structure_vec, i);
         if (current_struct->type == type)
         {
             memcpy(struct_out, current_struct, sizeof(struct magicnet_registered_structure));
-            res = 0;
-            break;
+            return 0;
         }
-        current_struct = vector_peek(structure_vec);
     }
+    return -1;
+}
 
+int magicnet_get_structure(int type, struct magicnet_registered_structure *struct_out)
+{
+    pthread_mutex_lock(&structure_lock);
+    int res = magicnet_get_structure_unlocked(type, struct_out);
+    pthread_mutex_unlock(&structure_lock);
     return res;
 }
 
@@ -95,9 +114,13 @@ int magicnet_get_structure(int type, struct magicnet_registered_structure *struc
  */
 int magicnet_register_structure(long type, size_t size)
 {
+    if (type < 0 || type > INT_MAX || !size || size > MAGICNET_magicnet_request_input_data_MAXIMUM_SIZE)
+        return -1;
     struct magicnet_registered_structure structure = {};
-    if (magicnet_get_structure(type, &structure) >= 0)
+    pthread_mutex_lock(&structure_lock);
+    if (!structure_vec || magicnet_get_structure_unlocked(type, &structure) >= 0)
     {
+        pthread_mutex_unlock(&structure_lock);
         return -1;
     }
 
@@ -105,12 +128,15 @@ int magicnet_register_structure(long type, size_t size)
     structure.type = type;
     structure.size = size;
     vector_push(structure_vec, &structure);
+    pthread_mutex_unlock(&structure_lock);
     return 0;
 }
 
 void magicnet_block_send_packet_free(struct magicnet_packet *packet)
 {
     struct magicnet_block_send *block_send_packet = &magicnet_signed_data(packet)->payload.block_send;
+    if (!block_send_packet->blocks)
+        return;
     vector_set_peek_pointer(block_send_packet->blocks, 0);
     struct block *block = vector_peek_ptr(block_send_packet->blocks);
     while (block)
@@ -179,6 +205,15 @@ void magicnet_free_packet_pointers(struct magicnet_packet *packet)
 
     switch (magicnet_signed_data(packet)->type)
     {
+    case MAGICNET_PACKET_TYPE_LOGIN_PROTOCOL_IDENTIFICATION_PACKET:
+        if (magicnet_signed_data(packet)->payload.login_protocol_iden.known_peers)
+        {
+            struct vector *peers = magicnet_signed_data(packet)->payload.login_protocol_iden.known_peers;
+            for (int i = 0; i < vector_count(peers); i++)
+                free(vector_at_ptr(peers, i));
+            vector_free(peers);
+        }
+        break;
     case MAGICNET_PACKET_TYPE_EMPTY_PACKET:
 
         break;
@@ -248,46 +283,85 @@ void magicnet_packet_free(struct magicnet_packet *packet)
     magicnet_free_packet_pointers(packet);
     free(packet);
 }
+static struct magicnet_program *magicnet_get_program_unlocked(const char *name)
+{
+    if (!program_vec || !name)
+        return NULL;
+    for (int i = 0; i < vector_count(program_vec); i++)
+    {
+        struct magicnet_program *program = vector_at_ptr(program_vec, i);
+        if (strncmp(program->name, name, sizeof(program->name)) == 0)
+            return program;
+    }
+    return NULL;
+}
+
 struct magicnet_program *magicnet_get_program(const char *name)
 {
-    vector_set_peek_pointer(program_vec, 0);
-    struct magicnet_program *program = vector_peek(program_vec);
-    while (program)
-    {
-        if (strncmp(program->name, name, sizeof(program->name)) == 0)
-        {
-            // A match?
-            break;
-        }
-        program = vector_peek(program_vec);
-    }
-
+    pthread_mutex_lock(&program_lock);
+    struct magicnet_program *program = magicnet_get_program_unlocked(name);
+    pthread_mutex_unlock(&program_lock);
     return program;
+}
+
+static int magicnet_program_start_polling(struct magicnet_shared_mutex_obj *shared)
+{
+    struct magicnet_client *client = magicnet_client_shared_hold(shared);
+    if (!client)
+        return -1;
+    magicnet_client_lock(client);
+    magicnet_client_monitor_packet_type(client, MAGICNET_PACKET_TYPE_USER_DEFINED);
+    magicnet_client_unlock(client);
+    // This owner belongs to the action once it has been queued.
+    struct magicnet_nthread_action *action = magicnet_threads_action_new(
+        magicnet_program_client_thread_poll, shared, magicnet_program_client_thread_poll_free);
+    if (!action)
+    {
+        magicnet_client_shared_release(shared);
+        return -1;
+    }
+    int res = magicnet_threads_push_action(action);
+    if (res < 0)
+    {
+        magicnet_client_shared_release(shared);
+        free(action);
+    }
+    return res;
 }
 
 void magicnet_reconnect(struct magicnet_program *program)
 {
+    if (!program)
+        return;
+    pthread_mutex_lock(&program->mutex);
     MAGICNET_SHARED_MUTEX_OBJECT(struct magicnet_client *) *sclient_new = magicnet_tcp_network_connect_for_ip(MAGICNET_LOCAL_SERVER_ADDRESS, MAGICNET_SERVER_PORT, 0, program->name);
     if (!sclient_new)
     {
+        pthread_mutex_unlock(&program->mutex);
+        return;
+    }
+    if (magicnet_program_start_polling(sclient_new) < 0)
+    {
+        magicnet_client_shared_release(sclient_new);
+        pthread_mutex_unlock(&program->mutex);
         return;
     }
 
-    struct magicnet_client *client_old = magicnet_client_shared_hold(program->client);
-    if (!client_old)
-    {
-        magicnet_client_shared_release(sclient_new);
-        return;
-    }
-    // Kill the old client..
-    magicnet_client_close(client_old);
-    magicnet_client_shared_release(program->client);
-    magicnet_client_shared_release(program->client);
+    struct magicnet_shared_mutex_obj *sclient_old = program->client;
+    struct magicnet_client *client_old = magicnet_client_shared_hold(sclient_old);
     program->client = sclient_new;
+    if (client_old)
+    {
+        magicnet_client_close(client_old);
+        magicnet_client_shared_release(sclient_old);
+        magicnet_client_shared_release(sclient_old);
+    }
+    pthread_mutex_unlock(&program->mutex);
 }
 
 int _magicnet_send_packet(struct magicnet_program *program, int packet_type, void *packet, bool reconnect_if_required)
 {
+    int res = -1;
     struct magicnet_registered_structure structure = {};
     struct magicnet_packet magicnet_packet = {};
     if (magicnet_get_structure(packet_type, &structure) < 0)
@@ -308,9 +382,11 @@ int _magicnet_send_packet(struct magicnet_program *program, int packet_type, voi
     magicnet_packet.signed_data.payload.user_defined.type = packet_type;
     strncpy(magicnet_packet.signed_data.payload.user_defined.program_name, program->name, sizeof(magicnet_packet.signed_data.payload.user_defined.program_name));
     magicnet_packet.signed_data.payload.user_defined.data = calloc(1, structure.size);
+    if (!magicnet_packet.signed_data.payload.user_defined.data)
+        goto out;
     magicnet_packet.signed_data.payload.user_defined.data_len = structure.size;
     memcpy(magicnet_packet.signed_data.payload.user_defined.data, packet, structure.size);
-    int res = magicnet_client_write_packet(client, &magicnet_packet, 0);
+    res = magicnet_client_write_packet(client, &magicnet_packet, 0);
     if (res < 0)
     {
         goto out;
@@ -322,15 +398,17 @@ out:
     {
         free(magicnet_packet.signed_data.payload.user_defined.data);
     }
+    if (client)
+        magicnet_client_shared_release(client->our_shared_ptr);
     if (res < 0)
     {
         if (reconnect_if_required)
         {
+            magicnet_reconnect(program);
             res = _magicnet_send_packet(program, packet_type, packet, false);
         }
     }
 
-    magicnet_client_shared_release(program->client);
     return res;
 }
 
@@ -339,10 +417,21 @@ int _magicnet_make_transaction(struct magicnet_program *program, int type, void 
     int res = 0;
     struct magicnet_packet *packet = magicnet_packet_new();
     struct block_transaction *transaction = block_transaction_build(program->name, data, size);
+    if (!packet || !transaction)
+    {
+        magicnet_packet_free(packet);
+        block_transaction_free(transaction);
+        return -1;
+    }
     struct magicnet_client *client = magicnet_client_shared_hold(program->client);
     transaction->type = type;
     magicnet_signed_data(packet)->type = MAGICNET_PACKET_TYPE_TRANSACTION_SEND;
     magicnet_signed_data(packet)->payload.transaction_send.transaction = transaction;
+    if (!client)
+    {
+        magicnet_packet_free(packet);
+        return -1;
+    }
     res = magicnet_client_write_packet(client, packet, 0);
     if (res < 0)
     {
@@ -355,6 +444,7 @@ out:
     {
         if (reconnect_if_required)
         {
+            magicnet_reconnect(program);
             res = _magicnet_make_transaction(program, type, data, size, false);
         }
     }
@@ -364,7 +454,12 @@ out:
 
 int magicnet_make_transaction(struct magicnet_program *program, int type, void *data, size_t size)
 {
-    return _magicnet_make_transaction(program, type, data, size, true);
+    if (!program)
+        return -1;
+    pthread_mutex_lock(&program->mutex);
+    int res = _magicnet_make_transaction(program, type, data, size, true);
+    pthread_mutex_unlock(&program->mutex);
+    return res;
 }
 
 int magicnet_make_transaction_using_buffer(struct magicnet_program *program, int type, struct buffer *buffer)
@@ -374,26 +469,30 @@ int magicnet_make_transaction_using_buffer(struct magicnet_program *program, int
 
 int magicnet_update_transaction_payload(struct block_transaction *transaction, void *ptr, size_t size)
 {
-    if (transaction->data.ptr)
-    {
-        free(transaction->data.ptr);
-    }
-    transaction->data.ptr = calloc(1, size);
+    if (!transaction || size > MAGICNET_MAX_SIZE_FOR_TRANSACTION_DATA || (size && !ptr))
+        return -1;
+    void *data = size ? malloc(size) : NULL;
+    if (size && !data)
+        return -1;
+    if (size)
+        memcpy(data, ptr, size);
+    free(transaction->data.ptr);
+    transaction->data.ptr = data;
     transaction->data.size = size;
-    memcpy(transaction->data.ptr, ptr, size);
     return 0;
 }
 
 int magicnet_read_transaction_council_certificate_initiate_transfer_data(struct block_transaction *transaction, struct block_transaction_council_certificate_initiate_transfer_request *council_certificate_transfer)
 {
     int res = 0;
+    struct buffer *buffer = NULL;
     if (transaction->type != MAGICNET_TRANSACTION_TYPE_INITIATE_CERTIFICATE_TRANSFER)
     {
         res = -1;
         goto out;
     }
 
-    struct buffer *buffer = buffer_wrap(transaction->data.ptr, transaction->data.size);
+    buffer = buffer_wrap(transaction->data.ptr, transaction->data.size);
     res = buffer_read_int(buffer, &council_certificate_transfer->flags);
     if (res < 0)
     {
@@ -451,11 +550,13 @@ int magicnet_read_transaction_council_certificate_initiate_transfer_data(struct 
     }
 
 out:
+    buffer_free(buffer);
     return res;
 }
 
 int magicnet_council_request_certificate(struct magicnet_program *program, const char *council_certificate_hash, struct magicnet_council_certificate **certificate_out)
 {
+    pthread_mutex_lock(&program->mutex);
     int res = 0;
     struct magicnet_request_input_data *input_data = magicnet_reqres_input_data_create((void *)council_certificate_hash, strlen(council_certificate_hash));
     struct magicnet_request_response_output_data *output_data = NULL;
@@ -468,8 +569,6 @@ int magicnet_council_request_certificate(struct magicnet_program *program, const
     {
         goto out;
     }
-    magicnet_client_shared_release(program->client);
-
     certificate = magicnet_council_certificate_create();
     if (!output_data->output || output_data->size <= 0)
     {
@@ -487,6 +586,9 @@ int magicnet_council_request_certificate(struct magicnet_program *program, const
     *certificate_out = certificate;
 
 out:
+    magicnet_client_shared_release(program->client);
+    if (res < 0 && certificate)
+        magicnet_council_certificate_free(certificate);
     if (output_data)
     {
         magicnet_reqres_output_data_free(output_data);
@@ -499,6 +601,7 @@ out:
     {
         buffer_free(buffer);
     }
+    pthread_mutex_unlock(&program->mutex);
     return res;
 }
 
@@ -521,6 +624,7 @@ int magicnet_read_transaction_council_certificate_claim_request(struct block_tra
     }
 
 out:
+    buffer_free(buffer);
     return res;
 }
 void magicnet_write_transaction_council_certificate_initiate_transfer_data_to_buffer(struct buffer *buffer, struct block_transaction_council_certificate_initiate_transfer_request *council_certificate_transfer)
@@ -664,24 +768,32 @@ out:
 int magicnet_send_packet(struct magicnet_program *program, int packet_type, void *packet)
 {
     int res = 0;
-
-    magicnet_client_shared_lock(program->client);
+    if (!program || !packet)
+        return -1;
+    pthread_mutex_lock(&program->mutex);
+    struct magicnet_shared_mutex_obj *shared = program->client;
+    magicnet_client_shared_lock(shared);
     res = _magicnet_send_packet(program, packet_type, packet, true);
-    magicnet_client_shared_unlock(program->client);
+    magicnet_client_shared_unlock(shared);
+    pthread_mutex_unlock(&program->mutex);
     return res;
 }
 
 int _magicnet_next_packet(struct magicnet_program *program, void **packet_out)
 {
-    int res = 0;
+    int res = -1;
     size_t payload_size = 0;
     void *payload_data = NULL;
     void *payload_clone = NULL;
 
     // Hold it to protect the memory!
     struct magicnet_client *client = magicnet_client_shared_hold(program->client);
+    struct magicnet_packet *packet = NULL;
+    *packet_out = NULL;
+    if (!client)
+        return -1;
     // We must locate the USER DEFINED PACKET from the monitoring queue
-    struct magicnet_packet *packet = magicnet_client_packet_monitoring_packet_queue_find_pop(client, MAGICNET_PACKET_TYPE_USER_DEFINED);
+    packet = magicnet_client_packet_monitoring_packet_queue_find_pop(client, MAGICNET_PACKET_TYPE_USER_DEFINED);
     if (!packet)
     {
         res = -1;
@@ -690,6 +802,11 @@ int _magicnet_next_packet(struct magicnet_program *program, void **packet_out)
 
     payload_size = magicnet_signed_data(packet)->payload.user_defined.data_len;
     payload_data = magicnet_signed_data(packet)->payload.user_defined.data;
+    struct magicnet_registered_structure structure;
+    long type = magicnet_signed_data(packet)->payload.user_defined.type;
+    if (type < 0 || type > INT_MAX ||
+        magicnet_get_structure(type, &structure) < 0 || structure.size != payload_size || !payload_data)
+        goto out;
     payload_clone = calloc(1, payload_size);
     if (!payload_clone)
     {
@@ -711,13 +828,10 @@ out:
     }
     if (res < 0)
     {
+        *packet_out = NULL;
         if (payload_clone)
         {
             free(payload_clone);
-        }
-        if (packet)
-        {
-            magicnet_packet_free(packet);
         }
     }
     return res;
@@ -730,21 +844,46 @@ out:
 int magicnet_next_packet(struct magicnet_program *program, void **packet_out)
 {
     int res = -1;
+    if (!program || !packet_out)
+        return -1;
+    pthread_mutex_lock(&program->mutex);
     magicnet_client_shared_lock(program->client);
     res = _magicnet_next_packet(program, packet_out);
 out:
     magicnet_client_shared_unlock(program->client);
+    pthread_mutex_unlock(&program->mutex);
     return res;
 }
 
 struct magicnet_program *magicnet_program_new()
 {
     struct magicnet_program *program = calloc(1, sizeof(struct magicnet_program));
+    if (!program)
+        return NULL;
+    pthread_mutexattr_t attr;
+    int res = pthread_mutexattr_init(&attr);
+    if (res == 0)
+    {
+        res = pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+        if (res == 0)
+            res = pthread_mutex_init(&program->mutex, &attr);
+        pthread_mutexattr_destroy(&attr);
+    }
+    if (res != 0)
+    {
+        free(program);
+        return NULL;
+    }
     return program;
 }
 
-void magicnet_program_free(struct magicnet_program *program)
+static void magicnet_program_free_unlocked(struct magicnet_program *program)
 {
+    if (!program)
+        return;
+    pthread_mutex_lock(&program->mutex);
+    if (program_vec)
+        vector_pop_ptr_value(program_vec, program);
     if (program->client)
     {
         struct magicnet_client *client = magicnet_client_shared_hold(program->client);
@@ -756,7 +895,16 @@ void magicnet_program_free(struct magicnet_program *program)
 
         magicnet_client_shared_release(program->client);
     }
+    pthread_mutex_unlock(&program->mutex);
+    pthread_mutex_destroy(&program->mutex);
     free(program);
+}
+
+void magicnet_program_free(struct magicnet_program *program)
+{
+    pthread_mutex_lock(&program_lock);
+    magicnet_program_free_unlocked(program);
+    pthread_mutex_unlock(&program_lock);
 }
 
 int magicnet_program_client_thread_poll_process_packet(struct magicnet_client *client, struct magicnet_packet *packet)
@@ -787,6 +935,11 @@ out:
     return res;
 }
 
+static void magicnet_program_response_cleanup(void *response)
+{
+    magicnet_reqres_response_free(response);
+}
+
 int magicnet_program_client_resreq_process_next_response(struct magicnet_client *client)
 {
     int res = 0;
@@ -804,8 +957,12 @@ int magicnet_program_client_resreq_process_next_response(struct magicnet_client 
             // this will allow the main thread to unpause..
             if (magicnet_signal_desc_valid(&response->signal_desc))
             {
-                res = magicnet_signal_post_for_signal_desc(&response->signal_desc, response, sizeof(*response), 0);
+                res = magicnet_signal_post_for_signal_desc_owned(&response->signal_desc, response, sizeof(*response), magicnet_program_response_cleanup);
             }
+            else
+                res = -1;
+            if (res < 0)
+                magicnet_reqres_response_free(response);
         }
     }
     magicnet_reqres_unlock(client->reqres);
@@ -815,12 +972,19 @@ int magicnet_program_client_resreq_process_next_response(struct magicnet_client 
 
 struct magicnet_client* magicnet_program_client_hold(struct magicnet_program* program)
 {
-    return magicnet_client_shared_hold(program->client);
+    if (!program)
+        return NULL;
+    pthread_mutex_lock(&program->mutex);
+    struct magicnet_client *client = magicnet_client_shared_hold(program->client);
+    if (!client)
+        pthread_mutex_unlock(&program->mutex);
+    return client;
 }
 
 void magicnet_program_client_release(struct magicnet_program* program)
 {
     magicnet_client_shared_release(program->client);
+    pthread_mutex_unlock(&program->mutex);
 }
 
 int magicnet_program_client_thread_poll(struct magicnet_nthread_action *action)
@@ -839,40 +1003,38 @@ int magicnet_program_client_thread_poll(struct magicnet_nthread_action *action)
 
     res = magicnet_client_poll(client, magicnet_program_client_thread_poll_process_packet);
     // Lets check if we have any reqres responses to deal with for this program
-    res = magicnet_program_client_resreq_process_next_response(client);
+    if (res >= 0)
+        res = magicnet_program_client_resreq_process_next_response(client);
 
     magicnet_client_shared_release(sclient);
 
-    // If theres an error we shall release one reference, this is the reference
-    // that was held the moment the thread was created.
-    if (res < 0)
-    {
-        magicnet_client_shared_release(sclient);
-    }
 out:
     return res;
 }
 
 void magicnet_program_client_thread_poll_free(struct magicnet_nthread_action *action, void *private_data)
 {
-    // No need to access the client it has been closed already.
-    // by the network
+    magicnet_client_shared_release(private_data);
 }
 
 void magicnet_program_release(struct magicnet_program *program)
 {
-    magicnet_client_shared_release(program->client);
+    magicnet_program_free(program);
 }
 struct magicnet_program *magicnet_program(const char *name)
 {
+    if (!name || strnlen(name, MAGICNET_PROGRAM_NAME_SIZE) >= MAGICNET_PROGRAM_NAME_SIZE)
+        return NULL;
     int res = 0;
     // Init the keys so we can deal with verification
     // we cant sign on a localhost client however.
     MAGICNET_keys_init();
-    struct magicnet_program *program = magicnet_get_program(name);
+    pthread_mutex_lock(&program_lock);
+    struct magicnet_program *program = magicnet_get_program_unlocked(name);
     if (program)
     {
         // We already got the program
+        pthread_mutex_unlock(&program_lock);
         return program;
     }
 
@@ -895,44 +1057,20 @@ struct magicnet_program *magicnet_program(const char *name)
     // Associate the program with the client.
     program->client = sclient;
 
-    // SO long the program is open we hold a reference
-    struct magicnet_client *lclient = magicnet_client_shared_hold(sclient);
-    if (!lclient)
-    {
-        res = -1;
-        goto out;
-    }
-
     strncpy(program->name, name, sizeof(program->name));
-    vector_push(program_vec, program);
-
-    // Lets setup monitoring before the threads begin
-    // We only care about user defined packets, this is what we must montior
-    magicnet_client_monitor_packet_type(lclient, MAGICNET_PACKET_TYPE_USER_DEFINED);
-    magicnet_client_shared_release(sclient);
-
-    struct magicnet_nthread_action *action = magicnet_threads_action_new(magicnet_program_client_thread_poll, sclient, magicnet_program_client_thread_poll_free);
-    if (!action)
-    {
-        res = -1;
+    res = magicnet_program_start_polling(sclient);
+    if (res < 0)
         goto out;
-    }
-
-    // We shall hold one reference to the shared pointer which the magicnet_program_client_thread_poll shall
-    // release upon an error or leaving.
-    // REMEMBER THE REFERNECE WILL BE RELEASED IN THE THREAD WE JUST ARE ABOUT TO START
-    // WHEN WE PUSH THE ACTION.
-    magicnet_client_shared_hold(sclient);
-    // Let's push this client to the thread for further polling and processing
-    magicnet_threads_push_action(action);
+    vector_push(program_vec, &program);
 
     // Now it will be processed throughout the threads infinitely until negative is returend.
 out:
     if (res < 0)
     {
-        magicnet_program_free(program);
+        magicnet_program_free_unlocked(program);
         program = NULL;
     }
+    pthread_mutex_unlock(&program_lock);
     return program;
 }
 
@@ -976,7 +1114,7 @@ void magicnet_transactions_request_set_target_key(struct magicnet_transactions_r
 }
 void magicnet_transactions_request_remove_transaction_group_hash(struct magicnet_transactions_request *request)
 {
-    bzero(request->transaction_group_hash, sizeof(request->transaction_group_hash));
+    memset(request->transaction_group_hash, 0, sizeof(request->transaction_group_hash));
 }
 
 void magicnet_transactions_request_set_transaction_group_hash(struct magicnet_transactions_request *request, const char *transaction_group_hash)
@@ -986,12 +1124,12 @@ void magicnet_transactions_request_set_transaction_group_hash(struct magicnet_tr
 
 void magicnet_transactions_request_remove_block_hash(struct magicnet_transactions_request *request)
 {
-    bzero(request->block_hash, sizeof(request->block_hash));
+    memset(request->block_hash, 0, sizeof(request->block_hash));
 }
 
 void magicnet_transactions_request_set_block_hash(struct magicnet_transactions_request *request, const char *hash)
 {
-    bzero(request->block_hash, sizeof(request->block_hash));
+    memset(request->block_hash, 0, sizeof(request->block_hash));
     strncpy(request->block_hash, hash, sizeof(request->block_hash));
 }
 

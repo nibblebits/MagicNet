@@ -2,12 +2,11 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <pthread.h>
-pthread_mutex_t log_lock;
+pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void magicnet_log_initialize()
 {
-    pthread_mutex_init(&log_lock, NULL);
-
+    // Static initialization also makes logging before server setup safe.
 }
 
 int magicnet_bug(const char* message, ...)

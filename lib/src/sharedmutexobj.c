@@ -40,9 +40,24 @@ int magicnet_shared_mutex_obj_fill_hold(struct magicnet_shared_mutex_obj *obj, v
     // thread action, recursive could be a bad idea
     // but for now we will keep it, maybe change it later.
     pthread_mutexattr_t mutex_attr;
-    pthread_mutexattr_init(&mutex_attr);
-    pthread_mutexattr_settype(&mutex_attr, PTHREAD_MUTEX_RECURSIVE);
-    pthread_mutex_init(obj->mutex, &mutex_attr);
+    int mutex_res = pthread_mutexattr_init(&mutex_attr);
+    if (mutex_res == 0)
+    {
+        mutex_res = pthread_mutexattr_settype(&mutex_attr, PTHREAD_MUTEX_RECURSIVE);
+        if (mutex_res == 0)
+            mutex_res = pthread_mutex_init(obj->mutex, &mutex_attr);
+        pthread_mutexattr_destroy(&mutex_attr);
+    }
+    if (mutex_res != 0)
+    {
+        free(obj->mutex);
+        obj->mutex = NULL;
+        obj->flags = MAGICNET_SHARED_MUTEX_OBJ_FLAG_STALE;
+        obj->owner_refcount = 0;
+        obj->functions.free_data = NULL;
+        obj->data = NULL;
+        res = -1;
+    }
 
 out:
     pthread_mutex_unlock(obj->refcount_mutex);
@@ -111,6 +126,7 @@ out:
 
 void *magicnet_shared_mutex_obj_owner_hold(struct magicnet_shared_mutex_obj *mutex_obj)
 {
+    void *data = NULL;
     // Is the mutex obj null, then return null
     if (!mutex_obj)
     {
@@ -121,11 +137,12 @@ void *magicnet_shared_mutex_obj_owner_hold(struct magicnet_shared_mutex_obj *mut
     if (!_magicnet_shared_mutex_obj_is_stale(mutex_obj))
     {
         mutex_obj->owner_refcount++;
+        data = mutex_obj->data;
     }
     pthread_mutex_unlock(mutex_obj->refcount_mutex);
 
     // returns NULL if nothing to hold.
-    return mutex_obj->data;
+    return data;
 }
 
 bool _magicnet_shared_mutex_obj_is_stale(struct magicnet_shared_mutex_obj *mutex_obj)
@@ -169,14 +186,13 @@ void magicnet_shared_mutex_obj_owner_release(struct magicnet_shared_mutex_obj *m
     }
     bool unlock_mutex = true;
     pthread_mutex_lock(mutex_obj->refcount_mutex);
-    mutex_obj->owner_refcount--;
-
-    if (mutex_obj->owner_refcount < 0)
+    if (mutex_obj->owner_refcount <= 0)
     {
         magicnet_bug("%s releasing a owner that was never held\n", __FUNCTION__);
         pthread_mutex_unlock(mutex_obj->refcount_mutex);
         return;
     }
+    mutex_obj->owner_refcount--;
 
     // Has the owner_refcount dropped to zero
     if (mutex_obj->owner_refcount == 0)
@@ -248,14 +264,13 @@ void magicnet_shared_mutex_obj_viewer_release(struct magicnet_shared_mutex_obj *
     }
     bool unlock_mutex = true;
     pthread_mutex_lock(mutex_obj->refcount_mutex);
-    mutex_obj->viewer_refcount--;
-
-    if (mutex_obj->viewer_refcount < 0)
+    if (mutex_obj->viewer_refcount <= 0)
     {
         magicnet_bug("%s releasing a viewer that never held\n", __FUNCTION__);
         pthread_mutex_unlock(mutex_obj->refcount_mutex);
         return;
     }
+    mutex_obj->viewer_refcount--;
 
     if (mutex_obj->viewer_refcount == 0)
     {
